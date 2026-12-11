@@ -106,7 +106,7 @@ All runs `--as user` (Medium integrity). Scripts: `spike/vm/matrix1*.cmd`,
 | 3 | console on pipe handles | yes | **PASS** |
 | 4 | vsock bridge + exec-agent round trip | yes | **PASS** |
 | 5 | virtio-net to gvproxy.exe + port forward | yes | **PASS** |
-| 6 | TSI | no | **OPEN** (bug, WIN-70) |
+| 6 | TSI | no | **OPEN** (WIN-70: fix in patch 0001, stress rerun pending) |
 | 7 | virtio-fs from NTFS | no | **OPEN** (WIN-71) |
 | 8 | pause by thread suspend | no | **OPEN** (clock lags, WIN-72) |
 
@@ -206,28 +206,40 @@ Link types on Windows: **unixstream (AF_UNIX, qemu length framing) only** —
 constructors are not compiled on Windows. Not tried: TCP (`-listen-qemu tcp://`),
 since libkrun has no TCP backend.
 
-### 6. TSI — OPEN (upstream bug, WIN-70)
+### 6. TSI — OPEN (WIN-70: root cause fixed, stress rerun pending)
 
-`VsockDevice::new(3, TsiFlags::HIJACK_INET)`, no virtio-net. DNS over UDP and
-TCP by IP work; **the first TCP connect after a UDP DNS lookup in the same
-process fails** with `EIO`:
+`VsockDevice::new(3, TsiFlags::HIJACK_INET)`, no virtio-net.
 
-```
-Connecting to 104.20.23.154 (104.20.23.154:80)   HTTP/1.1 403 Forbidden  <- WGET_BY_IP_1
-Name: example.com Address: 104.20.23.154 ...                           <- DNS
-WARN krun_devices::virtio::vsock::tsi_stream::windows] could not watch connect completion: id=... err=handle already registered
-push_connect_rsp: ..., result: -5
-wget: can't connect to remote host (104.20.23.154): I/O error          <- WGET_BY_NAME
-Connecting to 104.20.23.154 (104.20.23.154:80)   HTTP/1.1 403 Forbidden  <- WGET_BY_IP_AFTER_DNS
-```
+**Original failure (unpatched `f6f5811`)**: the first TCP connect after a UDP
+DNS lookup in the same process failed with `EIO`
+(`could not watch connect completion: ... err=handle already registered`),
+so `wget http://example.com` failed every time.
 
-So `wget http://example.com` fails every time. `tsi_stream/windows.rs`
-`do_connect` registers the new socket with `ControlOperation::Add` and finds
-the handle value still registered — most likely the just-closed DNS datagram
-socket was not removed from the Windows epoll emulation and Winsock reused the
-handle value. Upstream fix estimate: small (deregister on dgram release, or
-treat a stale registration as replace), ~1 day including a test. Not needed
-by nanosandbox, which uses gvproxy.
+**Root cause**: the Windows epoll emulation (`src/utils/src/windows/epoll.rs`)
+keys watches by SOCKET value and has no close hook; `TsiDgramProxy::release`
+closed the DNS socket without deleting its watch; Winsock reused the SOCKET
+value for the next TCP socket and `do_connect`'s `ctl_socket(Add)` hit the
+stale entry.
+
+**Fix**: [`deps/libkrun-patches/0001-utils-epoll-windows-survive-SOCKET-value-reuse-tsi_d.patch`](../deps/libkrun-patches/)
+(Add over a stale watch retires it; dgram release deregisters). Patches are
+applied on the VM by `spike/vm/apply-patches.cmd` (reset to `f6f5811`, `git
+apply` in name order), called from `spike/vm/build.cmd`.
+
+Evidence (VM, `--as user`, Medium integrity):
+
+| Check | Result |
+|---|---|
+| `cargo test -p krun-utils --lib -- windows::epoll` (`spike/vm/unit-tests.cmd`) | 16 passed, 0 failed, incl. `test_add_replaces_watch_of_closed_reused_socket`, `test_add_reports_reset_after_close_notification_was_consumed` |
+| `spike/guest/tsi-stress.sh` sequential: 20 × (`nslookup example.com` then `wget http://example.com/` by name) | **20/20** (`SEQ_RESULT nslookup+wget ok=20/20`) |
+| same script, 6 parallel workers × 10 × (3 lookups + wget + nc by name) | 40/50 per worker — **OPEN**: all 10 misses per worker were the `nc` step; busybox `nc` exits at stdin EOF before the reply arrives (by IP too, unrelated to TSI). Script fixed (`(printf ...; sleep 3) | nc`), rerun pending |
+
+Side finding, not a libkrun bug: a musl lookup sending A and AAAA back to back
+from one socket sometimes takes 2.5 s (one reply lost, musl retries). Debug
+logging showed both datagrams sent by the host and only one reply received.
+The same happens on the Windows host itself without any VM
+(`spike/vm/dns-host.ps1`: 10/20 and 11/20 replies from 1.1.1.1 / 8.8.8.8 for
+back-to-back A+AAAA pairs), so it is the Azure network path.
 
 ### 7. virtio-fs from NTFS — OPEN (WIN-71)
 
@@ -281,7 +293,7 @@ Hyper-V reference TSC clocksource (WIN-6).
 | 3 | console on pipe handles | yes | PASS |
 | 4 | vsock bridge, exec-agent round trip | yes | PASS |
 | 5 | virtio-net to gvproxy + port forward | yes | PASS |
-| 6 | TSI | no | OPEN (WIN-70) — TCP after UDP DNS fails (upstream bug, ~1 day) |
+| 6 | TSI | no | OPEN (WIN-70) — TCP-after-DNS bug fixed by patch 0001 (20/20); parallel stress rerun pending |
 | 7 | virtio-fs from NTFS | no | OPEN (WIN-71) — no symlinks without privilege, case collisions; `git status` 10k files 12.5 s cold |
 | 8 | pause by thread suspend | no | OPEN (WIN-72) — guest clock lags by the pause length |
 

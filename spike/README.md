@@ -53,7 +53,9 @@ cargo +stable build --locked --release -p libkrun --features blk,net,ffi
 Artifacts: `target\release\krun.dll` (3.7 MB, C API through the `ffi`
 feature) and `krun.dll.lib`. Build time: 1 min 16 s on the 4-vCPU VM.
 
-- **No patches to libkrun were needed.**
+- **No patches to libkrun were needed** for the required checks (1–5). Items
+  6–8 use our patches in `deps/libkrun-patches/`, applied on the VM by
+  `spike/vm/apply-patches.cmd` (called from `spike/vm/build.cmd`).
 - **Rust 1.94.0 (the pinned nanosandbox toolchain) does not build it**:
   `if let` guards (`src/devices/src/virtio/fs/windows/passthrough.rs:1916`)
   and `AtomicXxx::try_update` (`src/devices/src/virtio/vsock/tsi_stream/mod.rs:80`)
