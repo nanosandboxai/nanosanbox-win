@@ -1,3 +1,4 @@
 libkrun
 target/
 */target/
+boot/Cargo.lock

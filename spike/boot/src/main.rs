@@ -204,7 +204,7 @@ fn run(o: Opts) -> anyhow::Result<()> {
         .args(&argv)
         .workdir("/")
         .env(&["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"])
-        .set_root_disk_remount("/dev/vda", Some("ext4"), if o.root_ro { Some("ro") } else { None });
+        .set_root_disk_remount("/dev/vda", Some("ext4"), if o.root_ro { Some("ro,noload") } else { None });
     if net_sock.is_some() {
         ib = ib.dhcp(true);
     }

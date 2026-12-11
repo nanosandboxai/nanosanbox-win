@@ -108,7 +108,10 @@ Parity is reached when WIN-47, WIN-62 and WIN-68 pass.
 ## 5. Risks carried from the design
 
 - libkrun's WHP backend is unreleased; W1 decides. NO-GO on a required device
-  means fix upstream or activate W11.
+  means fix upstream or activate W11. **W1 result (2026-12-11): GO** — all
+  required devices pass on libkrun `main` @ `f6f5811` as a non-admin user; see
+  `docs/spike-results.md` for the follow-ups (Rust toolchain bump, `-windows`
+  kernel DLL, pause clock resync). W11 stays parked.
 - Tests on the Azure VM run as SYSTEM unless WIN-1 is done; identity and
   integrity-level paths are untested until then.
 - No CI runner can do nested virtualization on GitHub-hosted Windows; WIN-3

@@ -56,7 +56,11 @@ Every report must name the context the result came from.
   do not pass PowerShell inline through bash quoting.
 - `sync-to-vm.sh` env: `SRC` (local checkout), `BASE` (a commit on the public
   remote), `REMOTE`, `VM_DIR`. Defaults target the nanosandbox seam worktree.
-  For this repo: `SRC=/Users/janvaca/devdone-labs/nanosanbox-win VM_DIR='C:\dev\nanosanbox-win' ./sync-to-vm.sh`.
+  For this repo: `SRC=/Users/janvaca/devdone-labs/nanosanbox-win VM_DIR='C:\dev\nanosanbox-win' ./sync-to-vm.sh`
+  (needs a BASE commit on the remote).
+- `vm-put.sh <local> 'C:\remote' [...]` copies individual files (gzip +
+  base64 through run-command, ~2.5 MB of base64 per call, SHA-256 checked).
+  Use it when there is no remote commit to sync against, or for binaries.
 
 ## Rules
 

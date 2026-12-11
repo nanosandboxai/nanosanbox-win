@@ -1,0 +1,311 @@
+# W1 WHP spike results
+
+Spike for WIN-5 … WIN-9 (plan: `docs/superpowers/plans/2026-12-10-windows-spike-and-platform-seam.md`,
+Part A). Question: can libkrun's Windows Hypervisor Platform backend on
+upstream `main` carry nanosandbox on Windows 11 x64? Exact build steps, inputs
+and hashes: [`spike/README.md`](../spike/README.md). Run date: 2026-12-11.
+
+**Verdict: GO** (all required checks pass; details and follow-ups at the end).
+
+## Machine
+
+| | |
+|---|---|
+| Host | Azure `Standard_D4s_v6` (nested virtualization), VM `nanosb-dev-win11-1` |
+| OS | Windows 11 Pro 25H2, build 10.0.26200.10251 |
+| CPU / RAM | Intel Xeon Platinum 8573C, 4 logical processors, 16 GB |
+| WHP | `HypervisorPlatform` optional feature: Enabled |
+| Run context | every guest run: `--as user` → `CONTEXT=nanosbwin11\nanosbadmin Medium Mandatory` (UAC-limited token, Administrators deny-only, no privileges). Builds ran as SYSTEM. |
+| libkrun | `main` @ `f6f5811a91bb44015a4c46b02e529f06e55dc166` (2026-12-11), unpatched |
+| Kernel | libkrunfw v6.0.0 (Linux 7.3.6, ABI 6, TSIv4), **Linux x86_64 config** wrapped in `libkrunfw.dll` (see WIN-6) |
+| Guest | Alpine 3.25.0 minirootfs on an ext4 raw image (64 MiB) + exec-agent |
+| Toolchain | Rust stable 1.100.1, MSVC (VS 2022 Build Tools), LLVM 23.1.7 |
+
+Timings are wall clock on this nested-virtualization VM; bare metal will differ.
+
+## WIN-5: libkrun `main` builds for `x86_64-pc-windows-msvc`
+
+**PASS.** `cargo +stable build --locked --release -p libkrun --features blk,net,ffi`
+produces `krun.dll` (3.7 MB) + `krun.dll.lib` in 1 min 16 s. No patches.
+
+- Needs Rust ≥ the current stable: **1.94.0 fails** (`if let` guards in
+  `virtio/fs/windows/passthrough.rs:1916`, `atomic_try_update` in
+  `virtio/vsock/tsi_stream/mod.rs:80`, both E0658). nanosandbox's pinned 1.94
+  toolchain must move forward for the libkrun 2.0 migration (W4).
+- Needs LLVM on the Windows host: the build cross-compiles the guest init
+  (`init/init-binary`) for `x86_64-unknown-linux-musl` with clang + ld.lld,
+  and `libclang` for bindgen in optional crates.
+- The libkrun Makefile is not used on Windows; cargo directly.
+- libkrun 2.0 is a Rust crate with a native Rust API; the C header is
+  generated from it by `ffier`. `spike/boot` links libkrun statically through
+  the Rust API (as upstream's Windows test runner does) instead of loading
+  `krun.dll` through `include/libkrun.h`; the call names below are the Rust
+  ones (`krun::VmmBuilder::vcpus` ↔ `krun_vmm_builder_vcpus`, etc.).
+
+## WIN-6: guest kernel
+
+**PASS (with a packaging gap).** libkrun calls `LoadLibrary("libkrunfw.dll")`
+by basename, requires `krunfw_get_version() == 6` and calls
+`krunfw_get_kernel`. It is **located through the standard DLL search order**,
+so placing it next to the executable is enough (that is what the spike does).
+
+Upstream produces `libkrunfw.dll` only by cross-compiling on Linux
+(`make OS=Windows`, `config-libkrunfw-windows_x86_64`, MinGW); the v6.0.0
+release has **no Windows artifact**. The spike wrapped the kernel bundle of the
+official Linux release in a Rust cdylib (`spike/krunfw-shim`, load
+0x1000000, entry 0x24c9b70, size 0x16e0000). It boots, but the Linux config
+lacks the Hyper-V enlightenments: the guest reports
+`Hypervisor detected: Microsoft Hyper-V`, `tsc: Marking TSC unstable due to running on Hyper-V`
+and uses **`refined-jiffies`** as its only clocksource. The WHP backend
+advertises the reference-TSC synthetic feature (`WHP_ACCESS_REFERENCE_TSC` in
+`src/whp`), so the `-windows` config kernel should get
+`hyperv_clocksource_tsc_page`. W3 must build the `-windows` DLL in CI (Linux
+runner) and verify the clocksource; not done in the spike because the build
+needs Linux and the result had to cross a 4 KB-output run-command channel.
+
+## WIN-7: boot Alpine and print `SPIKE_OK`
+
+**PASS**, as the normal user (Medium integrity, no admin).
+
+```
+CONTEXT=nanosbwin11\nanosbadmin Medium Mandatory
+[host] vmm built after 1473 ms
+Linux localhost 7.3.6 #1 SMP PREEMPT_DYNAMIC Wed Nov 25 03:57:23 PM CET 2026 x86_64 Linux
+2
+SPIKE_OK
+[host] SPIKE_OK after 2350 ms
+```
+
+Boot path: NullFs virtio-fs `/dev/root` with the `krun-init` overlay →
+`krun-init` remounts `/dev/vda` (virtio-blk, ext4) as root and execs
+`/bin/sh -c "uname -a; nproc; echo SPIKE_OK"`. API: `Payload::load_krunfw`,
+`FsDevice::new_null` + `FsOverlay` + `krun_init::Config::set_root_disk_remount("/dev/vda", "ext4")`,
+`BlockDevice::new(.., DiskFormat::Raw)`, `ConsoleDevice::builder().add_default_console`,
+`BalloonDevice`, `RngDevice`, `VmmBuilder::vcpus(2).ram_mib(1024).build().run()`.
+
+**Boot time** (process start → `SPIKE_OK` read from the console pipe, 2 vCPU,
+1024 MiB, `boot bench 5`, warm file cache):
+
+| run | 1 | 2 | 3 | 4 | 5 | **median** |
+|---|---|---|---|---|---|---|
+| ms to `SPIKE_OK` | 963 | 937 | 962 | 942 | 939 | **942** |
+| ms to process exit (guest poweroff) | 1039 | 1009 | 1026 | 1012 | 1010 | |
+
+The very first boot after building was 2350 ms, of which 1.4 s was building
+the VMM (cold read of the 24 MB kernel DLL); later boots build the VMM in ~55 ms.
+
+## WIN-8: device matrix
+
+All runs `--as user` (Medium integrity). Scripts: `spike/vm/matrix1*.cmd`,
+`matrix2.cmd`, `matrix3*.cmd`; guest scripts in `spike/guest/`.
+
+| # | Check | Req. | Result |
+|---|---|---|---|
+| 1 | virtio-blk root (ro) + data disk | yes | **PASS** |
+| 2 | 1 / 2 / 4 vCPU (8, 16 tried) | yes | **PASS** |
+| 3 | console on pipe handles | yes | **PASS** |
+| 4 | vsock bridge + exec-agent round trip | yes | **PASS** |
+| 5 | virtio-net to gvproxy.exe + port forward | yes | **PASS** |
+| 6 | TSI | no | **PARTIAL** (bug) |
+| 7 | virtio-fs from NTFS | no | **PARTIAL** |
+| 8 | pause by thread suspend | no | **PASS** (clock lags) |
+
+### 1. virtio-blk root + data disk — PASS
+
+Root `BlockDevice::new("vda", rootfs.ext4, Raw)` + `set_read_only(true)`,
+remounted by init with options `ro,noload`; data disk
+`BlockDevice::new("vdb", data.ext4, Raw)` read-write. Boot 1 writes a UUID,
+boot 2 reads it back:
+
+```
+root mount: /dev/vda / ext4 ro,relatime,norecovery 0 0
+touch: /root-ro-probe: Read-only file system
+WROTE spike-data-36b67c10-397d-4a92-a06a-cac05b572d5d
+--- second boot
+READ spike-data-36b67c10-397d-4a92-a06a-cac05b572d5d
+```
+
+Notes: with plain `ro` the mount failed (`EXT4-fs (vda): write access unavailable, cannot proceed (try mounting with noload)`)
+because earlier read-write boots left the journal dirty — a read-only base
+image must be mounted `ro,noload` (or be built clean and never mounted rw).
+libkrun logs `ERROR krun_devices::virtio::block::device] Failed to sync block data on drop.`
+at exit for the read-only disk; cosmetic.
+
+### 2. Multi-vCPU — PASS
+
+`VmmBuilder::vcpus(n)`; guest `nproc`: 1→1, 2→2, 4→4, 8→8 (host has 4
+logical CPUs), and 16 vCPU + 4096 MiB → `NPROC=16`, `MemTotal: 4031060 kB`.
+16 is the kernel's `NR_CPUS`. Time to `SPIKE_OK`: 869 / 942 / 1037 / 2970 /
+4567 ms (overcommitted counts boot slower).
+
+### 3. Console on pipe handles — PASS
+
+`ConsoleBuilder::add_default_console(Some(stdin_pipe), Some(stdout_pipe), Some(stderr_pipe))`
+with `std::io::pipe()` anonymous pipes (non-TTY handles → libkrun creates the
+`krun-stdin` / `krun-stdout` / `krun-stderr` ports; `hvc0` goes to the log).
+The host writes `hello-from-host-pipe\n` to the stdin pipe and closes it; the
+guest runs `cat; echo SPIKE_OK`:
+
+```
+hello-from-host-pipe
+SPIKE_OK
+```
+
+Both the line and the EOF crossed. All other checks also read the guest
+through these pipes.
+
+### 4. vsock bridge + exec-agent — PASS
+
+`VsockDevice::new(3, TsiFlags::empty())` + `add_unix_port(1024, path, listen=true)`:
+libkrun listens on a host **AF_UNIX** path and forwards each connection to
+guest vsock port 1024, where the nanosandbox exec-agent listens. The host
+(`uds_windows::UnixStream`) sends one length-prefixed `ExecRequest`
+(`/bin/uname -a`) and reads `started`/`stdout`/`exit` events:
+
+```
+[guest-stderr] exec-agent: listening on vsock port 1024
+[guest-stderr] exec-agent: host connected
+[host] AGENT_OK exit=0 rtt_ms=3 stdout=Linux localhost 7.3.6 #1 SMP PREEMPT_DYNAMIC ... x86_64 Linux
+```
+
+Host endpoint types: the API offers **AF_UNIX paths only** (`add_unix_port`,
+both directions). No named pipe and no TCP endpoint for vsock ports
+(`add_port_forward` is the TSI port map). AF_UNIX paths are limited to 107
+bytes on Windows. Named-pipe transport for the nanosandbox client therefore
+stays on the host side (WIN seam), with AF_UNIX between VMM and runtime.
+
+### 5. virtio-net to gvproxy + port forward — PASS
+
+gvproxy v0.9.1 (`gvproxy-windows.exe`), started by the user:
+
+```
+gvproxy -listen-qemu unix:///dev/spike/run/net/gvq.sock -listen unix:///dev/spike/run/net/gva.sock -ssh-port -1 -debug
+```
+
+(Go wants drive-relative `unix:///dev/...` URLs; libkrun gets the same socket as
+`C:\dev\spike\run\net\gvq.sock`.) libkrun:
+`NetDevice::new_unixstream_path("eth0", path, 5a:94:ef:e4:0c:ee, CSUM|GUEST_CSUM|GUEST_TSO4|GUEST_UFO|HOST_TSO4|HOST_UFO, NetFlags::empty())`
+and `krun_init::Config::dhcp(true)`.
+
+```
+eth0:     inet 192.168.127.2/24 scope global eth0
+route: default via 192.168.127.1 dev eth0  metric 1 ;...
+resolv: nameserver 192.168.127.1
+WGET_EXIT=0
+PAGE: <title>Example Domain</title>
+READY8080
+[host] expose -> HTTP/1.0 200 OK
+[host] HOST_FETCH 3 ms: HTTP/1.0 200 OK | Content-Type: text/plain |  | GUEST8080
+```
+
+Port forward: `POST /services/forwarder/expose {"local":"127.0.0.1:18080","remote":"192.168.127.2:8080"}`
+on gvproxy's AF_UNIX API socket, then a host TCP connect to `127.0.0.1:18080`
+reached a busybox `nc -l -p 8080` in the guest.
+Link types on Windows: **unixstream (AF_UNIX, qemu length framing) only** —
+`new_unixstream_path` or `new_unixstream_handle`; the unixgram/vfkit
+constructors are not compiled on Windows. Not tried: TCP (`-listen-qemu tcp://`),
+since libkrun has no TCP backend.
+
+### 6. TSI — PARTIAL (upstream bug)
+
+`VsockDevice::new(3, TsiFlags::HIJACK_INET)`, no virtio-net. DNS over UDP and
+TCP by IP work; **the first TCP connect after a UDP DNS lookup in the same
+process fails** with `EIO`:
+
+```
+Connecting to 104.20.23.154 (104.20.23.154:80)   HTTP/1.1 403 Forbidden  <- WGET_BY_IP_1
+Name: example.com Address: 104.20.23.154 ...                           <- DNS
+WARN krun_devices::virtio::vsock::tsi_stream::windows] could not watch connect completion: id=... err=handle already registered
+push_connect_rsp: ..., result: -5
+wget: can't connect to remote host (104.20.23.154): I/O error          <- WGET_BY_NAME
+Connecting to 104.20.23.154 (104.20.23.154:80)   HTTP/1.1 403 Forbidden  <- WGET_BY_IP_AFTER_DNS
+```
+
+So `wget http://example.com` fails every time. `tsi_stream/windows.rs`
+`do_connect` registers the new socket with `ControlOperation::Add` and finds
+the handle value still registered — most likely the just-closed DNS datagram
+socket was not removed from the Windows epoll emulation and Winsock reused the
+handle value. Upstream fix estimate: small (deregister on dgram release, or
+treat a stale registration as replace), ~1 day including a test. Not needed
+by nanosandbox, which uses gvproxy.
+
+### 7. virtio-fs from NTFS — PARTIAL
+
+`FsDevice::new("work", C:\dev\spike\run\share)` (default
+`PermissionSemantics::LinuxComplete`), guest `mount -t virtiofs work /mnt`:
+
+| Operation | Result |
+|---|---|
+| create / write / append / read | OK (`hello|appended|`) |
+| `chmod +x` then `stat`, exec | OK: mode 755 (kept in WSL `$LXMOD` EA), `./run.sh` runs |
+| owner | `0:0 644` for new files |
+| `ln -s` | **`Operation not permitted`** — the Medium-integrity user has no `SeCreateSymbolicLinkPrivilege` and Developer Mode is off |
+| `case.txt` + `CASE.txt` | **collide**: one entry on the host, both names read `upper` (directory is case-insensitive; `fsutil file queryCaseSensitiveInfo` → disabled) |
+| `git status`, 10,000-file repo (git from `apk add git` through gvproxy) | 12.52 s cold, 0.47 s warm; host-native Git for Windows on the same tree: 0.61 s / 0.05 s |
+
+Matches design §5.3: virtio-fs from NTFS is usable but not a POSIX
+workspace; the in-guest ext4 workspace stays the default. Fixable on the host
+side: enable per-directory case sensitivity on the share root
+(`fsutil file setCaseSensitiveInfo`, needs admin once or WSL-style tooling) and
+store symlinks as WSL reparse points/EAs instead of NTFS symlinks (upstream
+change, estimate days).
+
+### 8. Pause by thread suspend — PASS (clock lags)
+
+`boot pause` runs the VM in a child process and calls `NtSuspendProcess` /
+`NtResumeProcess` on it for 10 s (libkrun's `VmmHandle::pause` is macOS/Linux
+only). The guest kept running after resume and finished normally:
+
+```
+[host 1797008648.190] TICK 3 1797008647
+[host 1797008648.190] NtSuspendProcess -> 0x0; sleeping 10 s
+[host 1797008658.190] NtResumeProcess -> 0x0
+[host 1797008659.190] TICK 4 1797008648
+...
+[host 1797008667.190] TICK 12 1797008656
+[host 1797008668.188] SPIKE_OK      child status exit code: 0
+```
+
+Guest clock skew: the guest clock stopped while suspended and did not catch
+up: **guest − host ≈ −11 s** after resume (−1 s before), constant
+afterwards. nanosandbox needs a resync after pause (libkrun `timesync`
+feature or guest-side `hwclock -s`/NTP); also expected to improve with the
+Hyper-V reference TSC clocksource (WIN-6).
+
+## WIN-9: verdict
+
+| # | Check | Required | Result |
+|---|---|---|---|
+| 1 | virtio-blk root + data disk | yes | PASS |
+| 2 | multi-vCPU (1/2/4, also 8 and 16) | yes | PASS |
+| 3 | console on pipe handles | yes | PASS |
+| 4 | vsock bridge, exec-agent round trip | yes | PASS |
+| 5 | virtio-net to gvproxy + port forward | yes | PASS |
+| 6 | TSI | no | PARTIAL — TCP after UDP DNS fails (upstream bug, ~1 day) |
+| 7 | virtio-fs from NTFS | no | PARTIAL — no symlinks without privilege, case collisions; `git status` 10k files 12.5 s cold |
+| 8 | pause by thread suspend | no | PASS — guest clock lags by the pause length |
+
+### **GO**
+
+Every required check passes on libkrun `main` @ `f6f5811`, unpatched, run by a
+non-admin user at Medium integrity, with a ~0.94 s median boot to a shell
+command. The WHP driver (W3/W4 plans) can be planned on this basis.
+
+Items the next plans must carry (none blocks GO):
+
+1. **Toolchain**: libkrun `main` needs current stable Rust (1.100.1 used);
+   1.94.0 does not compile it. Bump nanosandbox's toolchain in W4.
+2. **Kernel DLL**: build `libkrunfw.dll` from the `-windows` config with
+   `make OS=Windows` in CI (W3) and verify the guest uses
+   `hyperv_clocksource_tsc_page`; the spike's Linux-config kernel runs on
+   `refined-jiffies`. Load it from the application directory only.
+3. **libkrun is unreleased**: pin a commit; the C API is generated and
+   changes with it. Consuming libkrun as a Rust crate (static link) is the
+   simplest route for the Rust runtime.
+4. **Read-only base images** must be mounted `ro,noload` (or kept clean).
+5. **Pause/resume**: no `VmmHandle::pause` on Windows yet; process suspend
+   works but the guest clock needs a resync afterwards.
+6. Optional paths with upstream fixes: TSI connect-after-DNS (`handle already
+   registered`, ~1 day), virtio-fs symlinks/case on NTFS (days).
+7. vsock host endpoints are AF_UNIX only (≤107-byte paths); named pipes stay
+   on the client side of the runtime.
