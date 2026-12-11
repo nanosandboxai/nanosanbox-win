@@ -5,7 +5,7 @@ Part A). Question: can libkrun's Windows Hypervisor Platform backend on
 upstream `main` carry nanosandbox on Windows 11 x64? Exact build steps, inputs
 and hashes: [`spike/README.md`](../spike/README.md). Run date: 2026-12-11.
 
-**Status: NOT FINISHED.** Checks 1–6 pass (GO for the architecture), but items 7–8 are OPEN and must reach PASS (AGENTS.md: no partial status). Tracked as WIN-71, WIN-72 (WIN-70 PASS).
+**Status: NOT FINISHED.** Checks 1–7 pass (GO for the architecture), but item 8 is OPEN and must reach PASS (AGENTS.md: no partial status). Tracked as WIN-72 (WIN-70, WIN-71 PASS).
 
 ## Machine
 
@@ -107,7 +107,7 @@ All runs `--as user` (Medium integrity). Scripts: `spike/vm/matrix1*.cmd`,
 | 4 | vsock bridge + exec-agent round trip | yes | **PASS** |
 | 5 | virtio-net to gvproxy.exe + port forward | yes | **PASS** |
 | 6 | TSI | no | **PASS** (WIN-70, patch 0001) |
-| 7 | virtio-fs from NTFS | no | **OPEN** (WIN-71) |
+| 7 | virtio-fs from NTFS | no | **PASS** (WIN-71, patch 0002 + share setup) |
 | 8 | pause by thread suspend | no | **OPEN** (clock lags, WIN-72) |
 
 ### 1. virtio-blk root + data disk — PASS
@@ -245,26 +245,44 @@ The same happens on the Windows host itself without any VM
 (`spike/vm/dns-host.ps1`: 10/20 and 11/20 replies from 1.1.1.1 / 8.8.8.8 for
 back-to-back A+AAAA pairs), so it is the Azure network path.
 
-### 7. virtio-fs from NTFS — OPEN (WIN-71)
+### 7. virtio-fs from NTFS — PASS (WIN-71, with patch 0002 + `spike/boot/src/share.rs`)
 
 `FsDevice::new("work", C:\dev\spike\run\share)` (default
-`PermissionSemantics::LinuxComplete`), guest `mount -t virtiofs work /mnt`:
+`PermissionSemantics::LinuxComplete`), guest `mount -t virtiofs work /mnt`.
+Script `spike/vm/win71.cmd` (guest `spike/guest/fs.sh`, then a fresh VM on the
+same share runs `spike/guest/fs2.sh`), `--as user`. The token has no
+`SeCreateSymbolicLinkPrivilege` and Developer Mode is off
+(`spike/vm/env-check.cmd`: `NO_SeCreateSymbolicLinkPrivilege`,
+`DEVMODE_KEY_ABSENT`).
 
-| Operation | Result |
+Before (unpatched): `ln -s` → `Operation not permitted`; `case.txt` and
+`CASE.txt` collided into one file.
+
+Fixes:
+- **Symlinks** — [`deps/libkrun-patches/0002-virtio-fs-windows-make-guest-symlinks-LX_SYMLINK-rep.patch`](../deps/libkrun-patches/):
+  guest `symlink` creates a WSL-style `IO_REPARSE_TAG_LX_SYMLINK`
+  (`0xa000001d`) reparse point, which needs no privilege; `readlink`/`stat`
+  read it back. Unit tests `lx_symlink_payload_round_trips`,
+  `lx_symlink_is_created_without_privilege_and_reads_back` pass as the user.
+- **Case sensitivity** — `spike/boot/src/share.rs` sets NTFS per-directory case
+  sensitivity on the share tree before exposing it. NTFS requires
+  delete-child on the directory; a folder the user creates outside the profile
+  inherits only *Modify*, so the first attempt fails with ACCESS_DENIED. The
+  code then grants the current user (the owner) `FILE_DELETE_CHILD`
+  (container-inherit) on the share root and retries — no admin, no manual
+  step. (Diagnosis: `spike/vm/cs-probe.cmd`; under `%LOCALAPPDATA%` it works
+  without the grant.)
+
+Results (boot 1, then boot 2 = remount in a new VM):
+
+| Requirement | Result |
 |---|---|
-| create / write / append / read | OK (`hello|appended|`) |
-| `chmod +x` then `stat`, exec | OK: mode 755 (kept in WSL `$LXMOD` EA), `./run.sh` runs |
-| owner | `0:0 644` for new files |
-| `ln -s` | **`Operation not permitted`** — the Medium-integrity user has no `SeCreateSymbolicLinkPrivilege` and Developer Mode is off |
-| `case.txt` + `CASE.txt` | **collide**: one entry on the host, both names read `upper` (directory is case-insensitive; `fsutil file queryCaseSensitiveInfo` → disabled) |
-| `git status`, 10,000-file repo (git from `apk add git` through gvproxy) | 12.52 s cold, 0.47 s warm; host-native Git for Windows on the same tree: 0.61 s / 0.05 s |
-
-Matches design §5.3: virtio-fs from NTFS is usable but not a POSIX
-workspace; the in-guest ext4 workspace stays the default. Fixable on the host
-side: enable per-directory case sensitivity on the share root
-(`fsutil file setCaseSensitiveInfo`, needs admin once or WSL-style tooling) and
-store symlinks as WSL reparse points/EAs instead of NTFS symlinks (upstream
-change, estimate days).
+| `ln -s` creates a symlink that reads back | PASS: relative, absolute (`/etc/alpine-release`), `../../`, directory; `ls -l` shows `lrwxrwxrwx`; host sees reparse tag `0xa000001d` |
+| survives remount | PASS: all three targets and contents read back in boot 2; `rm` of a symlink works |
+| names differing only in case are distinct | PASS: `case.txt`=lower, `CASE.txt`=upper, 2 entries (also in a new subdirectory, and after `mv case.txt Case.txt`); host lists `CASE.txt` and `Case.txt` |
+| `chmod +x` persists | PASS: mode 755 and executes, in boot 1 and boot 2 |
+| `git status`, 10,000-file repo, warm < 2 s | PASS: boot 1 0.36 s / 0.26 s, boot 2 0.40 s / 0.23 s (cold 10.1 s / 13.4 s; host-native Git 0.07 s) |
+| host-side setup by our code | PASS: `[host] case sensitivity denied ...; granting current user delete-child` → `case-sensitive dirs 114 (114 changed) in 837 ms`; boot 2: `117 (0 changed) in 7 ms` |
 
 ### 8. Pause by thread suspend — OPEN (clock lags, WIN-72)
 
@@ -298,12 +316,12 @@ Hyper-V reference TSC clocksource (WIN-6).
 | 4 | vsock bridge, exec-agent round trip | yes | PASS |
 | 5 | virtio-net to gvproxy + port forward | yes | PASS |
 | 6 | TSI | no | PASS (WIN-70, patch 0001) — 20/20 sequential, 300/300 parallel |
-| 7 | virtio-fs from NTFS | no | OPEN (WIN-71) — no symlinks without privilege, case collisions; `git status` 10k files 12.5 s cold |
+| 7 | virtio-fs from NTFS | no | PASS (WIN-71) — symlinks, case-distinct names, chmod, `git status` warm 0.23–0.40 s |
 | 8 | pause by thread suspend | no | OPEN (WIN-72) — guest clock lags by the pause length |
 
 ### Architecture: GO — spike: NOT FINISHED
 
-Items 7–8 are OPEN and must reach PASS before W1 is done (AGENTS.md).
+Item 8 is OPEN and must reach PASS before W1 is done (AGENTS.md).
 
 Every required check passes on libkrun `main` @ `f6f5811`, unpatched, run by a
 non-admin user at Medium integrity, with a ~0.94 s median boot to a shell

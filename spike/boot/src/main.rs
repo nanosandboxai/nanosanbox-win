@@ -3,7 +3,7 @@
 //!
 //!   boot run   [opts] -- <guest sh script>   boot once; print guest output
 //!   boot bench N -- <run args>               N child boots, time to SPIKE_OK
-//!   boot pause -- <run args>                 suspend the child VMM 10 s
+//!   boot pause [--cycles N] [--secs S] -- <run args>   suspend the child VMM, measure clock skew
 //!
 //! run options:
 //!   --vcpus N  --ram MiB  --root IMG  --root-ro  --data IMG
@@ -11,6 +11,7 @@
 //!   --vsock-sock PATH      map guest vsock port 1024 to host AF_UNIX PATH (listen)
 //!   --agent-test           connect to --vsock-sock and do one exec-agent round trip
 //!   --tsi                  vsock device with TSI (HIJACK_INET), no virtio-net
+//!   --vsock                plain vsock device (carries host time sync to krun-init)
 //!   --gvproxy EXE          start gvproxy, attach virtio-net (unixstream), DHCP
 //!   --expose H:G           after the guest prints READY<G>, publish 127.0.0.1:H -> guest:G
 //!   --stdin TEXT           write TEXT + "\n" to the console stdin pipe, then close it
@@ -23,6 +24,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail};
+
+mod share;
 
 const MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee]; // gvproxy static lease -> 192.168.127.2
 const GUEST_IP: &str = "192.168.127.2";
@@ -55,6 +58,7 @@ struct Opts {
     vsock_sock: Option<String>,
     agent_test: bool,
     tsi: bool,
+    vsock: bool,
     gvproxy: Option<String>,
     expose: Option<(u16, u16)>,
     stdin: Option<String>,
@@ -94,6 +98,7 @@ fn parse_run(args: &[String]) -> anyhow::Result<Opts> {
             "--vsock-sock" => o.vsock_sock = Some(val(&mut i)?),
             "--agent-test" => o.agent_test = true,
             "--tsi" => o.tsi = true,
+            "--vsock" => o.vsock = true,
             "--gvproxy" => o.gvproxy = Some(val(&mut i)?),
             "--expose" => {
                 let v = val(&mut i)?;
@@ -239,9 +244,14 @@ fn run(o: Opts) -> anyhow::Result<()> {
         devices.add(krun::BlockDevice::new("vdb", d, krun::DiskFormat::Raw).map_err(|e| anyhow!("BlockDevice data: {e:?}"))?);
     }
     for (tag, dir) in &o.shares {
+        // WIN-71: POSIX names on NTFS need per-directory case sensitivity.
+        let t = Instant::now();
+        let (seen, changed) = share::make_tree_case_sensitive(std::path::Path::new(dir))
+            .with_context(|| format!("make share {tag} case-sensitive"))?;
+        println!("[host] share {tag}: case-sensitive dirs {seen} ({changed} changed) in {} ms", t.elapsed().as_millis());
         devices.add(krun::FsDevice::new(tag, dir).map_err(|e| anyhow!("FsDevice::new {tag}: {e:?}"))?);
     }
-    if o.vsock_sock.is_some() || o.tsi {
+    if o.vsock_sock.is_some() || o.tsi || o.vsock {
         let flags = if o.tsi { krun::TsiFlags::HIJACK_INET } else { krun::TsiFlags::empty() };
         let mut v = krun::VsockDevice::new(3, flags).map_err(|e| anyhow!("VsockDevice: {e:?}"))?;
         if let Some(p) = &o.vsock_sock {
@@ -450,26 +460,97 @@ unsafe extern "system" {
     fn NtResumeProcess(h: *mut std::ffi::c_void) -> i32;
 }
 
+/// `boot pause [--cycles N] [--secs S] -- <run args>`: run the guest (guest/tick.sh
+/// prints `TICK <epoch.nanos>` every 0.5 s) in a child VMM process, suspend the
+/// whole process N times for S seconds, and measure guest - host wall clock
+/// from the first tick after each resume and ~3 s later.
 fn pause(args: &[String]) -> anyhow::Result<()> {
-    let mut child = spawn_child(args)?;
+    let mut cycles = 1usize;
+    let mut secs = 10u64;
+    let mut i = 0;
+    while i < args.len() && args[i] != "--" {
+        match args[i].as_str() {
+            "--cycles" => { i += 1; cycles = args[i].parse()?; }
+            "--secs" => { i += 1; secs = args[i].parse()?; }
+            a => bail!("unknown pause option {a}"),
+        }
+        i += 1;
+    }
+    let rest: Vec<String> = args.iter().skip(i + 1).cloned().collect();
+    let mut child = spawn_child(&rest)?;
     let h = child.as_raw_handle();
     let out = child.stdout.take().unwrap();
-    let mut ticks = 0;
+    // Ticks seen since the last resume (None before the first pause).
+    let mut since_resume: Option<usize> = None;
+    let mut warmup = 0;
+    let mut done = 0;
+    let mut first = Vec::new();
+    let mut settled = Vec::new();
+    let mut before = 0.0f64;
     for line in BufReader::new(out).lines() {
         let line = line?;
-        println!("[host {:.3}] {line}", now_epoch());
-        if line.starts_with("TICK") {
-            ticks += 1;
-            if ticks == 3 {
-                let r = unsafe { NtSuspendProcess(h) };
-                println!("[host {:.3}] NtSuspendProcess -> {r:#x}; sleeping 10 s", now_epoch());
-                std::thread::sleep(Duration::from_secs(10));
-                let r = unsafe { NtResumeProcess(h) };
-                println!("[host {:.3}] NtResumeProcess -> {r:#x}", now_epoch());
+        let host = now_epoch();
+        let Some(g) = line.strip_prefix("TICK ").and_then(|t| t.trim().parse::<f64>().ok()) else {
+            println!("[host {host:.3}] {line}");
+            continue;
+        };
+        let skew = g - host;
+        match since_resume.as_mut() {
+            None => {
+                warmup += 1;
+                if warmup < 4 {
+                    continue;
+                }
+            }
+            Some(n) => {
+                *n += 1;
+                if *n == 1 {
+                    first.push(skew);
+                } else if *n == 7 {
+                    settled.push(skew);
+                    println!(
+                        "PAUSE_CYCLE {} before={before:+.3} first_tick={:+.3} after_3s={skew:+.3}",
+                        done,
+                        first[done - 1]
+                    );
+                } else {
+                    continue;
+                }
+                if *n < 7 {
+                    continue;
+                }
+                if done == cycles {
+                    break;
+                }
             }
         }
+        before = skew;
+        let r = unsafe { NtSuspendProcess(h) };
+        if r != 0 {
+            bail!("NtSuspendProcess -> {r:#x}");
+        }
+        std::thread::sleep(Duration::from_secs(secs));
+        let r = unsafe { NtResumeProcess(h) };
+        if r != 0 {
+            bail!("NtResumeProcess -> {r:#x}");
+        }
+        done += 1;
+        since_resume = Some(0);
     }
-    println!("child status {}", child.wait()?);
+    let _ = child.kill();
+    let _ = child.wait();
+    let worst = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    let ok = settled.len() == cycles && worst(&first) < 1.0 && worst(&settled) < 1.0;
+    println!(
+        "PAUSE_SUMMARY cycles={}/{cycles} pause_s={secs} max_abs_first_tick={:.3} max_abs_after_3s={:.3} -> {}",
+        settled.len(),
+        worst(&first),
+        worst(&settled),
+        if ok { "PASS" } else { "FAIL" }
+    );
+    if !ok {
+        finish(1);
+    }
     Ok(())
 }
 
@@ -482,10 +563,7 @@ fn main() {
             let rest = args.iter().skip_while(|a| *a != "--").skip(1).cloned().collect::<Vec<_>>();
             bench(n, &rest)
         }
-        Some("pause") => {
-            let rest = args.iter().skip_while(|a| *a != "--").skip(1).cloned().collect::<Vec<_>>();
-            pause(&rest)
-        }
+        Some("pause") => pause(&args[1..]),
         _ => Err(anyhow!("usage: boot run|bench N|pause ... (see source header)")),
     };
     if let Err(e) = res {
