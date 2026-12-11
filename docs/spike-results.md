@@ -44,24 +44,20 @@ produces `krun.dll` (3.7 MB) + `krun.dll.lib` in 1 min 16 s. No patches.
 
 ## WIN-6: guest kernel
 
-**PASS (with a packaging gap).** libkrun calls `LoadLibrary("libkrunfw.dll")`
+**PASS.** libkrun calls `LoadLibrary("libkrunfw.dll")`
 by basename, requires `krunfw_get_version() == 6` and calls
 `krunfw_get_kernel`. It is **located through the standard DLL search order**,
 so placing it next to the executable is enough (that is what the spike does).
 
 Upstream produces `libkrunfw.dll` only by cross-compiling on Linux
 (`make OS=Windows`, `config-libkrunfw-windows_x86_64`, MinGW); the v6.0.0
-release has **no Windows artifact**. The spike wrapped the kernel bundle of the
-official Linux release in a Rust cdylib (`spike/krunfw-shim`, load
-0x1000000, entry 0x24c9b70, size 0x16e0000). It boots, but the Linux config
-lacks the Hyper-V enlightenments: the guest reports
-`Hypervisor detected: Microsoft Hyper-V`, `tsc: Marking TSC unstable due to running on Hyper-V`
-and uses **`refined-jiffies`** as its only clocksource. The WHP backend
-advertises the reference-TSC synthetic feature (`WHP_ACCESS_REFERENCE_TSC` in
-`src/whp`), so the `-windows` config kernel should get
-`hyperv_clocksource_tsc_page`. W3 must build the `-windows` DLL in CI (Linux
-runner) and verify the clocksource; not done in the spike because the build
-needs Linux and the result had to cross a 4 KB-output run-command channel.
+release has **no Windows artifact**. The first run wrapped the kernel bundle of
+the official Linux release in a Rust cdylib (`spike/krunfw-shim`); it booted
+but used `refined-jiffies` as its only clocksource. The final run uses the
+production `-windows` config DLL, built on the VM inside a libkrun guest
+(`deps/libkrunfw/build-in-guest.sh`); the guest reports
+`CLOCKSOURCE: hyperv_clocksource_tsc_page` (see item 8). Building that DLL in
+CI on every release is W3 work (WIN-17–21), not a spike item.
 
 ## WIN-7: boot Alpine and print `SPIKE_OK`
 
