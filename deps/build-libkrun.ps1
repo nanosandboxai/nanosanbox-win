@@ -1,0 +1,115 @@
+<#
+.SYNOPSIS
+  Reproducible Windows build of libkrun 2.0 (WHP backend) for nanosandbox.
+
+.DESCRIPTION
+  Clones upstream libkrun at the pinned commit, applies the patches carried in
+  deps/libkrun-patches (in name order), and builds krun.dll + krun.dll.lib with
+  the C API (features blk,net,ffi) for x86_64-pc-windows-msvc.
+
+  The output is bit-for-bit reproducible: the MSVC linker runs with /Brepro
+  (no timestamps) and source paths are remapped, so two builds in different
+  directories produce the same SHA-256. Hashes and build inputs are written to
+  <OutDir>\SHA256SUMS and <OutDir>\BUILDINFO.txt.
+
+  Needs (no admin): git, Rust 1.100.1 with the x86_64-unknown-linux-musl target
+  (libkrun embeds a musl guest init), LLVM (clang, ld.lld, libclang) at
+  $LlvmDir, and the MSVC build tools (VS 2022 Build Tools).
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File deps\build-libkrun.ps1 -OutDir C:\dev\out\libkrun
+#>
+[CmdletBinding()]
+param(
+  [string]$OutDir = (Join-Path $PSScriptRoot 'out\libkrun'),
+  [string]$WorkDir = (Join-Path $env:TEMP 'nanosb-libkrun-build'),
+  [string]$LlvmDir = 'C:\llvm',
+  [string]$Toolchain = '1.100.1',
+  # Source: upstream libkrun main at the pinned commit (also present in the
+  # nanosandboxai/libkrun fork). Patches in deps/libkrun-patches are applied
+  # on top unless -NoPatches is given (for a fork branch that already has them).
+  [string]$Repo = 'https://github.com/containers/libkrun',
+  [string]$Commit = 'f6f5811a91bb44015a4c46b02e529f06e55dc166',   # main, 2026-12-11
+  [switch]$NoPatches
+)
+# 'Continue': Windows PowerShell 5.1 turns any native stderr line (git, rustup,
+# cargo progress) into a terminating error under 'Stop'. Failures are caught
+# through exit codes in Run and explicit throws.
+$ErrorActionPreference = 'Continue'
+Set-StrictMode -Version Latest
+
+# ---- Pinned inputs ---------------------------------------------------------
+$Features = 'blk,net,ffi'
+$Patches = @(if (-not $NoPatches) { Get-ChildItem -Path (Join-Path $PSScriptRoot 'libkrun-patches') -Filter '*.patch' | Sort-Object Name })
+
+function Run([string]$exe, [string[]]$argv) {
+  & $exe @argv
+  if ($LASTEXITCODE -ne 0) { throw "$exe $($argv -join ' ') failed with exit code $LASTEXITCODE" }
+}
+
+# ---- Tools -------------------------------------------------------------------
+foreach ($t in 'clang.exe', 'ld.lld.exe', 'libclang.dll') {
+  if (-not (Test-Path (Join-Path $LlvmDir "bin\$t"))) { throw "LLVM tool missing: $LlvmDir\bin\$t" }
+}
+Run 'rustup' @('toolchain', 'install', $Toolchain, '--profile', 'minimal')
+Run 'rustup' @('target', 'add', '--toolchain', $Toolchain, 'x86_64-unknown-linux-musl')
+
+# ---- Source --------------------------------------------------------------------
+$src = Join-Path $WorkDir 'libkrun'
+if (Test-Path $src) { Remove-Item -Recurse -Force $src }
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+# Fetch exactly the pinned commit (shallow), not a branch: the pin does not
+# depend on which branches the source repository carries.
+Run 'git' @('init', '--quiet', $src)
+Run 'git' @('-C', $src, 'fetch', '--quiet', '--depth', '1', $Repo, $Commit)
+Run 'git' @('-C', $src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', 'FETCH_HEAD')
+$head = (& git -C $src rev-parse HEAD).Trim()
+if ($head -ne $Commit) { throw "checkout mismatch: $head != $Commit" }
+foreach ($p in $Patches) {
+  Write-Host "applying $($p.Name)"
+  Run 'git' @('-C', $src, 'apply', '--whitespace=nowarn', $p.FullName)
+}
+
+# ---- Build -------------------------------------------------------------------
+$env:PATH = "$LlvmDir\bin;$env:PATH"
+$env:LIBCLANG_PATH = "$LlvmDir\bin"
+$env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = 'clang'
+$env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = '-C link-arg=-target -C link-arg=x86_64-linux-gnu -C link-arg=-fuse-ld=lld'
+# Reproducibility: no PE timestamps, no build paths in the binary.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = @(
+  '-C link-arg=/Brepro',
+  "--remap-path-prefix=$src=/libkrun",
+  "--remap-path-prefix=$cargoHome=/cargo"
+) -join ' '
+$env:CARGO_TARGET_DIR = Join-Path $WorkDir 'target'
+$env:SOURCE_DATE_EPOCH = '0'
+Push-Location $src
+try {
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  Run 'cargo' @("+$Toolchain", 'build', '--locked', '--release', '-p', 'libkrun', '--target', 'x86_64-pc-windows-msvc', '--features', $Features)
+  $sw.Stop()
+} finally { Pop-Location }
+
+# ---- Output --------------------------------------------------------------------
+$rel = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release'
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+Copy-Item (Join-Path $rel 'krun.dll') $OutDir -Force
+Copy-Item (Join-Path $rel 'krun.dll.lib') $OutDir -Force
+Copy-Item (Join-Path $src 'include\libkrun.h') $OutDir -Force
+$files = 'krun.dll', 'krun.dll.lib', 'libkrun.h'
+$sums = foreach ($f in $files) {
+  '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 (Join-Path $OutDir $f)).Hash.ToLower(), $f
+}
+Set-Content -Path (Join-Path $OutDir 'SHA256SUMS') -Value $sums -Encoding ascii
+$rustc = (& rustup run $Toolchain rustc --version).Trim()
+$info = @(
+  "libkrun: $Repo @ $Commit",
+  "features: $Features",
+  "toolchain: $rustc",
+  "target: x86_64-pc-windows-msvc"
+) + ($Patches | ForEach-Object { "patch: {0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name }) + @(
+  "build_seconds: $([int]$sw.Elapsed.TotalSeconds)"
+)
+Set-Content -Path (Join-Path $OutDir 'BUILDINFO.txt') -Value $info -Encoding ascii
+$sums | Write-Host
