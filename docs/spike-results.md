@@ -5,7 +5,7 @@ Part A). Question: can libkrun's Windows Hypervisor Platform backend on
 upstream `main` carry nanosandbox on Windows 11 x64? Exact build steps, inputs
 and hashes: [`spike/README.md`](../spike/README.md). Run date: 2026-12-11.
 
-**Status: NOT FINISHED.** Checks 1–7 pass (GO for the architecture), but item 8 is OPEN and must reach PASS (AGENTS.md: no partial status). Tracked as WIN-72 (WIN-70, WIN-71 PASS).
+**Status: NOT FINISHED.** Items 6–8 (WIN-70..72) now pass individually with our patches; the full matrix 1–8 must be re-run on the patched build (libkrun + patches 0001–0003) as the normal user before the spike is done.
 
 ## Machine
 
@@ -108,7 +108,7 @@ All runs `--as user` (Medium integrity). Scripts: `spike/vm/matrix1*.cmd`,
 | 5 | virtio-net to gvproxy.exe + port forward | yes | **PASS** |
 | 6 | TSI | no | **PASS** (WIN-70, patch 0001) |
 | 7 | virtio-fs from NTFS | no | **PASS** (WIN-71, patch 0002 + share setup) |
-| 8 | pause by thread suspend | no | **OPEN** (clock lags, WIN-72) |
+| 8 | pause by thread suspend | no | **PASS** (WIN-72, production kernel + patch 0003) |
 
 ### 1. virtio-blk root + data disk — PASS
 
@@ -284,27 +284,60 @@ Results (boot 1, then boot 2 = remount in a new VM):
 | `git status`, 10,000-file repo, warm < 2 s | PASS: boot 1 0.36 s / 0.26 s, boot 2 0.40 s / 0.23 s (cold 10.1 s / 13.4 s; host-native Git 0.07 s) |
 | host-side setup by our code | PASS: `[host] case sensitivity denied ...; granting current user delete-child` → `case-sensitive dirs 114 (114 changed) in 837 ms`; boot 2: `117 (0 changed) in 7 ms` |
 
-### 8. Pause by thread suspend — OPEN (clock lags, WIN-72)
+### 8. Pause by thread suspend — PASS (WIN-72: production kernel + patch 0003)
 
 `boot pause` runs the VM in a child process and calls `NtSuspendProcess` /
-`NtResumeProcess` on it for 10 s (libkrun's `VmmHandle::pause` is macOS/Linux
-only). The guest kept running after resume and finished normally:
+`NtResumeProcess` on it (libkrun's `VmmHandle::pause` is macOS/Linux only).
+
+**Before**: with the spike kernel (official Linux libkrunfw bundle,
+clocksource `refined-jiffies`) the guest clock stopped while suspended:
+guest − host ≈ −11 s after an ~11 s pause, constant afterwards.
+
+**Mechanism (our code)**:
+1. **Production kernel config.** `libkrunfw.dll` built with `make OS=Windows`
+   (`config-libkrunfw-windows_x86_64`: `CONFIG_HYPERV=y`,
+   `CONFIG_HYPERV_TIMER=y`) → clocksource `hyperv_clocksource_tsc_page`,
+   which keeps counting while the VMM process is suspended. Built on the
+   VM inside a libkrun guest: `deps/libkrunfw/build-in-guest.sh` via
+   `spike/vm/build-krunfw.cmd` (libkrunfw v6.0.0, kernel
+   `libkrun/linux@546a7ae2603ff0771c3f0f1cfc88d2c0beebf4fb`, Alpine v3.25
+   chroot, 728 s on 4 vCPUs). Two build-host fixes in the script: the kernel
+   tarball is made from a shallow `git clone` (codeload.github.com answered
+   HTTP 429), and objtool gets a 1 MiB alternate signal stack (musl's fixed
+   8 KiB `SIGSTKSZ` makes `sigaltstack` fail with ENOMEM on this CPU).
+   `libkrunfw.dll` SHA-256 `74cda7fc1ce545633a80015df373e38637e5e7e9511b2b05c314cd593733310d`,
+   `.config` SHA-256 `083489e75c8948caf19fd0881a0e9b91265d4c48cc7c86ddda63ba7e1896de64`.
+2. **Host time resync.** [`deps/libkrun-patches/0003-vsock-run-the-timesync-thread-on-Windows-follow-up-s.patch`](../deps/libkrun-patches/):
+   runs libkrun's vsock timesync thread on Windows (was macOS only) and adds
+   follow-up sends after start and after a long nap. krun-init is built with
+   `timesync` (`spike/boot/Cargo.toml`); `boot --vsock` adds the vsock device.
+   Without the follow-ups the only boot-time packet was dropped (`TSYNC
+   dropped ...: no RX buffer`, guest not ready), leaving the guest on its
+   whole-second RTC time.
+
+**Measurement**: `spike/vm/win72.cmd`, `--as user`, 10 × 10 s pauses. The
+host sends a line on the console, the guest (`spike/guest/probe.sh`) answers
+with its wall clock read through the `adjtimex` syscall; skew = guest −
+midpoint of send/receive, uncertainty ±RTT/2. PASS needs |skew| + RTT/2 < 1 s
+right after resume and 3 s later, every cycle. (This busybox `date` has no
+`%N` — it prints `1797022103.` — so `date`-based ticks are only good to 1 s;
+an earlier attempt measured with them was discarded.)
 
 ```
-[host 1797008648.190] TICK 3 1797008647
-[host 1797008648.190] NtSuspendProcess -> 0x0; sleeping 10 s
-[host 1797008658.190] NtResumeProcess -> 0x0
-[host 1797008659.190] TICK 4 1797008648
+[guest] CLOCKSOURCE: hyperv_clocksource_tsc_page
+PAUSE_START skew=-0.097 rtt/2=0.242
+PAUSE_CYCLE 1 before=-0.097 first=-0.002(rtt/2 0.005) after_3s=+0.004(rtt/2 0.006)
+PAUSE_CYCLE 2 before=+0.004 first=+0.004(rtt/2 0.006) after_3s=+0.001(rtt/2 0.004)
 ...
-[host 1797008667.190] TICK 12 1797008656
-[host 1797008668.188] SPIKE_OK      child status exit code: 0
+PAUSE_CYCLE 10 before=+0.002 first=+0.000(rtt/2 0.001) after_3s=+0.000(rtt/2 0.001)
+PAUSE_SUMMARY cycles_ok=10/10 pause_s=10 max(|skew|+rtt/2) first=0.011 after_3s=0.010 -> PASS
 ```
 
-Guest clock skew: the guest clock stopped while suspended and did not catch
-up: **guest − host ≈ −11 s** after resume (−1 s before), constant
-afterwards. nanosandbox needs a resync after pause (libkrun `timesync`
-feature or guest-side `hwclock -s`/NTP); also expected to improve with the
-Hyper-V reference TSC clocksource (WIN-6).
+Control, same kernel without the vsock device (no timesync): the pause adds
+no lag, but the guest stays at its boot RTC offset (−0.61 s on that boot,
+up to 1 s in general):
+`PAUSE_CYCLE 1..3 first=-0.615/-0.610/-0.610 after_3s=-0.611/-0.611/-0.613`.
+Both parts are needed.
 
 ## WIN-9: verdict
 
@@ -317,11 +350,11 @@ Hyper-V reference TSC clocksource (WIN-6).
 | 5 | virtio-net to gvproxy + port forward | yes | PASS |
 | 6 | TSI | no | PASS (WIN-70, patch 0001) — 20/20 sequential, 300/300 parallel |
 | 7 | virtio-fs from NTFS | no | PASS (WIN-71) — symlinks, case-distinct names, chmod, `git status` warm 0.23–0.40 s |
-| 8 | pause by thread suspend | no | OPEN (WIN-72) — guest clock lags by the pause length |
+| 8 | pause by thread suspend | no | PASS (WIN-72) — guest within 11 ms of host after each of 10 pauses |
 
 ### Architecture: GO — spike: NOT FINISHED
 
-Item 8 is OPEN and must reach PASS before W1 is done (AGENTS.md).
+The full matrix 1–8 re-run on the patched build is OPEN (AGENTS.md).
 
 Every required check passes on libkrun `main` @ `f6f5811`, unpatched, run by a
 non-admin user at Medium integrity, with a ~0.94 s median boot to a shell

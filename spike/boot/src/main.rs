@@ -15,6 +15,7 @@
 //!   --gvproxy EXE          start gvproxy, attach virtio-net (unixstream), DHCP
 //!   --expose H:G           after the guest prints READY<G>, publish 127.0.0.1:H -> guest:G
 //!   --stdin TEXT           write TEXT + "\n" to the console stdin pipe, then close it
+//!   --stdin-forward        copy this process's stdin to the console stdin pipe
 //!   --script-file F       read the guest script from F instead of after `--`
 //!   --dir DIR  --log LEVEL  --timeout SECS
 use std::io::{BufRead, BufReader, Read, Write};
@@ -62,6 +63,7 @@ struct Opts {
     gvproxy: Option<String>,
     expose: Option<(u16, u16)>,
     stdin: Option<String>,
+    stdin_forward: bool,
     dir: String,
     log: String,
     timeout: u64,
@@ -106,6 +108,7 @@ fn parse_run(args: &[String]) -> anyhow::Result<Opts> {
                 o.expose = Some((h.parse()?, g.parse()?));
             }
             "--stdin" => o.stdin = Some(val(&mut i)?),
+            "--stdin-forward" => o.stdin_forward = true,
             "--dir" => o.dir = val(&mut i)?,
             "--log" => o.log = val(&mut i)?,
             "--timeout" => o.timeout = val(&mut i)?.parse()?,
@@ -302,6 +305,21 @@ fn run(o: Opts) -> anyhow::Result<()> {
     if let Some(text) = o.stdin.clone() {
         in_w.write_all(format!("{text}\n").as_bytes())?;
         drop(in_w);
+    } else if o.stdin_forward {
+        let mut in_w = in_w;
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match std::io::stdin().read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if in_w.write_all(&buf[..n]).is_err() || in_w.flush().is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
     } else {
         std::mem::forget(in_w);
     }
@@ -460,11 +478,14 @@ unsafe extern "system" {
     fn NtResumeProcess(h: *mut std::ffi::c_void) -> i32;
 }
 
-/// `boot pause [--cycles N] [--secs S] -- <run args>`: run the guest (guest/tick.sh
-/// prints `TICK <epoch.nanos>` every 0.5 s) in a child VMM process, suspend the
-/// whole process N times for S seconds, and measure guest - host wall clock
-/// from the first tick after each resume and ~3 s later.
+/// `boot pause [--cycles N] [--secs S] -- <run args>`: run the guest
+/// (guest/probe.sh answers each console input line with `PROBE <epoch.nanos>`)
+/// in a child VMM process, suspend the whole process N times for S seconds,
+/// and measure guest - host wall clock NTP-style right after each resume and
+/// 3 s later: skew = guest - (t_send + t_recv) / 2, uncertainty +-RTT/2.
+/// PASS when |skew| + RTT/2 < 1 s for every measurement.
 fn pause(args: &[String]) -> anyhow::Result<()> {
+    use std::sync::mpsc;
     let mut cycles = 1usize;
     let mut secs = 10u64;
     let mut i = 0;
@@ -476,55 +497,61 @@ fn pause(args: &[String]) -> anyhow::Result<()> {
         }
         i += 1;
     }
-    let rest: Vec<String> = args.iter().skip(i + 1).cloned().collect();
-    let mut child = spawn_child(&rest)?;
+    let mut rest: Vec<String> = vec!["--stdin-forward".into()];
+    rest.extend(args.iter().skip(i + 1).cloned());
+    let mut a = vec!["run".to_string()];
+    a.extend(rest);
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(&a)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()?;
     let h = child.as_raw_handle();
+    let mut input = child.stdin.take().unwrap();
     let out = child.stdout.take().unwrap();
-    // Ticks seen since the last resume (None before the first pause).
-    let mut since_resume: Option<usize> = None;
-    let mut warmup = 0;
-    let mut done = 0;
-    let mut first = Vec::new();
-    let mut settled = Vec::new();
-    let mut before = 0.0f64;
-    for line in BufReader::new(out).lines() {
-        let line = line?;
-        let host = now_epoch();
-        let Some(g) = line.strip_prefix("TICK ").and_then(|t| t.trim().parse::<f64>().ok()) else {
-            println!("[host {host:.3}] {line}");
-            continue;
-        };
-        let skew = g - host;
-        match since_resume.as_mut() {
-            None => {
-                warmup += 1;
-                if warmup < 4 {
-                    continue;
-                }
-            }
-            Some(n) => {
-                *n += 1;
-                if *n == 1 {
-                    first.push(skew);
-                } else if *n == 7 {
-                    settled.push(skew);
-                    println!(
-                        "PAUSE_CYCLE {} before={before:+.3} first_tick={:+.3} after_3s={skew:+.3}",
-                        done,
-                        first[done - 1]
-                    );
-                } else {
-                    continue;
-                }
-                if *n < 7 {
-                    continue;
-                }
-                if done == cycles {
-                    break;
-                }
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
             }
         }
-        before = skew;
+    });
+    // One NTP-style probe: (skew, half round trip), or None on timeout.
+    let mut probe = |wait: Duration| -> anyhow::Result<Option<(f64, f64)>> {
+        while rx.try_recv().is_ok() {}
+        let t0 = now_epoch();
+        input.write_all(b"p\n")?;
+        input.flush()?;
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok(line) = rx.recv_timeout(left) else { return Ok(None) };
+            if let Some(g) = line.trim().strip_prefix("PROBE ").and_then(|t| t.trim().parse::<f64>().ok()) {
+                let t1 = now_epoch();
+                return Ok(Some((g - (t0 + t1) / 2.0, (t1 - t0) / 2.0)));
+            }
+            if !line.starts_with('p') && !line.trim().is_empty() {
+                println!("[guest] {line}");
+            }
+        }
+    };
+    // Wait for the guest to boot and answer.
+    let boot = Instant::now();
+    let mut before = loop {
+        if let Some(r) = probe(Duration::from_millis(500))? {
+            break r;
+        }
+        if boot.elapsed() > Duration::from_secs(60) {
+            bail!("guest never answered a probe");
+        }
+    };
+    println!("PAUSE_START skew={:+.3} rtt/2={:.3}", before.0, before.1);
+    let bound = |r: (f64, f64)| r.0.abs() + r.1;
+    let (mut worst_first, mut worst_after, mut ok_cycles) = (0.0f64, 0.0f64, 0);
+    for c in 1..=cycles {
         let r = unsafe { NtSuspendProcess(h) };
         if r != 0 {
             bail!("NtSuspendProcess -> {r:#x}");
@@ -534,18 +561,25 @@ fn pause(args: &[String]) -> anyhow::Result<()> {
         if r != 0 {
             bail!("NtResumeProcess -> {r:#x}");
         }
-        done += 1;
-        since_resume = Some(0);
+        let first = probe(Duration::from_secs(10))?.ok_or_else(|| anyhow!("no probe answer after resume"))?;
+        std::thread::sleep(Duration::from_secs(3));
+        let after = probe(Duration::from_secs(10))?.ok_or_else(|| anyhow!("no probe answer 3 s after resume"))?;
+        println!(
+            "PAUSE_CYCLE {c} before={:+.3} first={:+.3}(rtt/2 {:.3}) after_3s={:+.3}(rtt/2 {:.3})",
+            before.0, first.0, first.1, after.0, after.1
+        );
+        worst_first = worst_first.max(bound(first));
+        worst_after = worst_after.max(bound(after));
+        if bound(first) < 1.0 && bound(after) < 1.0 {
+            ok_cycles += 1;
+        }
+        before = after;
     }
     let _ = child.kill();
     let _ = child.wait();
-    let worst = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-    let ok = settled.len() == cycles && worst(&first) < 1.0 && worst(&settled) < 1.0;
+    let ok = ok_cycles == cycles;
     println!(
-        "PAUSE_SUMMARY cycles={}/{cycles} pause_s={secs} max_abs_first_tick={:.3} max_abs_after_3s={:.3} -> {}",
-        settled.len(),
-        worst(&first),
-        worst(&settled),
+        "PAUSE_SUMMARY cycles_ok={ok_cycles}/{cycles} pause_s={secs} max(|skew|+rtt/2) first={worst_first:.3} after_3s={worst_after:.3} -> {}",
         if ok { "PASS" } else { "FAIL" }
     );
     if !ok {
