@@ -5,7 +5,7 @@ Part A). Question: can libkrun's Windows Hypervisor Platform backend on
 upstream `main` carry nanosandbox on Windows 11 x64? Exact build steps, inputs
 and hashes: [`spike/README.md`](../spike/README.md). Run date: 2026-12-11.
 
-**Verdict: GO** (all required checks pass; details and follow-ups at the end).
+**Status: NOT FINISHED.** The five required checks pass (GO for the architecture), but items 6–8 are OPEN and must reach PASS (AGENTS.md: no partial status). Tracked as WIN-70, WIN-71, WIN-72.
 
 ## Machine
 
@@ -106,9 +106,9 @@ All runs `--as user` (Medium integrity). Scripts: `spike/vm/matrix1*.cmd`,
 | 3 | console on pipe handles | yes | **PASS** |
 | 4 | vsock bridge + exec-agent round trip | yes | **PASS** |
 | 5 | virtio-net to gvproxy.exe + port forward | yes | **PASS** |
-| 6 | TSI | no | **PARTIAL** (bug) |
-| 7 | virtio-fs from NTFS | no | **PARTIAL** |
-| 8 | pause by thread suspend | no | **PASS** (clock lags) |
+| 6 | TSI | no | **OPEN** (bug, WIN-70) |
+| 7 | virtio-fs from NTFS | no | **OPEN** (WIN-71) |
+| 8 | pause by thread suspend | no | **OPEN** (clock lags, WIN-72) |
 
 ### 1. virtio-blk root + data disk — PASS
 
@@ -206,7 +206,7 @@ Link types on Windows: **unixstream (AF_UNIX, qemu length framing) only** —
 constructors are not compiled on Windows. Not tried: TCP (`-listen-qemu tcp://`),
 since libkrun has no TCP backend.
 
-### 6. TSI — PARTIAL (upstream bug)
+### 6. TSI — OPEN (upstream bug, WIN-70)
 
 `VsockDevice::new(3, TsiFlags::HIJACK_INET)`, no virtio-net. DNS over UDP and
 TCP by IP work; **the first TCP connect after a UDP DNS lookup in the same
@@ -229,7 +229,7 @@ handle value. Upstream fix estimate: small (deregister on dgram release, or
 treat a stale registration as replace), ~1 day including a test. Not needed
 by nanosandbox, which uses gvproxy.
 
-### 7. virtio-fs from NTFS — PARTIAL
+### 7. virtio-fs from NTFS — OPEN (WIN-71)
 
 `FsDevice::new("work", C:\dev\spike\run\share)` (default
 `PermissionSemantics::LinuxComplete`), guest `mount -t virtiofs work /mnt`:
@@ -250,7 +250,7 @@ side: enable per-directory case sensitivity on the share root
 store symlinks as WSL reparse points/EAs instead of NTFS symlinks (upstream
 change, estimate days).
 
-### 8. Pause by thread suspend — PASS (clock lags)
+### 8. Pause by thread suspend — OPEN (clock lags, WIN-72)
 
 `boot pause` runs the VM in a child process and calls `NtSuspendProcess` /
 `NtResumeProcess` on it for 10 s (libkrun's `VmmHandle::pause` is macOS/Linux
@@ -281,17 +281,19 @@ Hyper-V reference TSC clocksource (WIN-6).
 | 3 | console on pipe handles | yes | PASS |
 | 4 | vsock bridge, exec-agent round trip | yes | PASS |
 | 5 | virtio-net to gvproxy + port forward | yes | PASS |
-| 6 | TSI | no | PARTIAL — TCP after UDP DNS fails (upstream bug, ~1 day) |
-| 7 | virtio-fs from NTFS | no | PARTIAL — no symlinks without privilege, case collisions; `git status` 10k files 12.5 s cold |
-| 8 | pause by thread suspend | no | PASS — guest clock lags by the pause length |
+| 6 | TSI | no | OPEN (WIN-70) — TCP after UDP DNS fails (upstream bug, ~1 day) |
+| 7 | virtio-fs from NTFS | no | OPEN (WIN-71) — no symlinks without privilege, case collisions; `git status` 10k files 12.5 s cold |
+| 8 | pause by thread suspend | no | OPEN (WIN-72) — guest clock lags by the pause length |
 
-### **GO**
+### Architecture: GO — spike: NOT FINISHED
+
+Items 6–8 are OPEN and must reach PASS before W1 is done (AGENTS.md).
 
 Every required check passes on libkrun `main` @ `f6f5811`, unpatched, run by a
 non-admin user at Medium integrity, with a ~0.94 s median boot to a shell
 command. The WHP driver (W3/W4 plans) can be planned on this basis.
 
-Items the next plans must carry (none blocks GO):
+Items the next plans must carry:
 
 1. **Toolchain**: libkrun `main` needs current stable Rust (1.100.1 used);
    1.94.0 does not compile it. Bump nanosandbox's toolchain in W4.
