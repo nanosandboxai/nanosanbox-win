@@ -5,7 +5,7 @@ Part A). Question: can libkrun's Windows Hypervisor Platform backend on
 upstream `main` carry nanosandbox on Windows 11 x64? Exact build steps, inputs
 and hashes: [`spike/README.md`](../spike/README.md). Run date: 2026-12-11.
 
-**Status: NOT FINISHED.** The five required checks pass (GO for the architecture), but items 6–8 are OPEN and must reach PASS (AGENTS.md: no partial status). Tracked as WIN-70, WIN-71, WIN-72.
+**Status: NOT FINISHED.** Checks 1–6 pass (GO for the architecture), but items 7–8 are OPEN and must reach PASS (AGENTS.md: no partial status). Tracked as WIN-71, WIN-72 (WIN-70 PASS).
 
 ## Machine
 
@@ -106,7 +106,7 @@ All runs `--as user` (Medium integrity). Scripts: `spike/vm/matrix1*.cmd`,
 | 3 | console on pipe handles | yes | **PASS** |
 | 4 | vsock bridge + exec-agent round trip | yes | **PASS** |
 | 5 | virtio-net to gvproxy.exe + port forward | yes | **PASS** |
-| 6 | TSI | no | **OPEN** (WIN-70: fix in patch 0001, stress rerun pending) |
+| 6 | TSI | no | **PASS** (WIN-70, patch 0001) |
 | 7 | virtio-fs from NTFS | no | **OPEN** (WIN-71) |
 | 8 | pause by thread suspend | no | **OPEN** (clock lags, WIN-72) |
 
@@ -206,7 +206,7 @@ Link types on Windows: **unixstream (AF_UNIX, qemu length framing) only** —
 constructors are not compiled on Windows. Not tried: TCP (`-listen-qemu tcp://`),
 since libkrun has no TCP backend.
 
-### 6. TSI — OPEN (WIN-70: root cause fixed, stress rerun pending)
+### 6. TSI — PASS (WIN-70, with patch 0001)
 
 `VsockDevice::new(3, TsiFlags::HIJACK_INET)`, no virtio-net.
 
@@ -232,7 +232,11 @@ Evidence (VM, `--as user`, Medium integrity):
 |---|---|
 | `cargo test -p krun-utils --lib -- windows::epoll` (`spike/vm/unit-tests.cmd`) | 16 passed, 0 failed, incl. `test_add_replaces_watch_of_closed_reused_socket`, `test_add_reports_reset_after_close_notification_was_consumed` |
 | `spike/guest/tsi-stress.sh` sequential: 20 × (`nslookup example.com` then `wget http://example.com/` by name) | **20/20** (`SEQ_RESULT nslookup+wget ok=20/20`) |
-| same script, 6 parallel workers × 10 × (3 lookups + wget + nc by name) | 40/50 per worker — **OPEN**: all 10 misses per worker were the `nc` step; busybox `nc` exits at stdin EOF before the reply arrives (by IP too, unrelated to TSI). Script fixed (`(printf ...; sleep 3) | nc`), rerun pending |
+| same script, 6 parallel workers × 10 × (3 lookups + `wget` + `nc` by name), in parallel | **6 × 50/50**; no `WARN`/`ERROR` in the libkrun log (`--log warn`); 230 s total |
+
+First stress run: 40/50 per worker; every miss was the `nc` step, where busybox
+`nc` exits at stdin EOF before the reply arrives (by IP too, unrelated to TSI).
+Script fixed (`(printf ...; sleep 3) | nc`); the rerun above is the result.
 
 Side finding, not a libkrun bug: a musl lookup sending A and AAAA back to back
 from one socket sometimes takes 2.5 s (one reply lost, musl retries). Debug
@@ -293,13 +297,13 @@ Hyper-V reference TSC clocksource (WIN-6).
 | 3 | console on pipe handles | yes | PASS |
 | 4 | vsock bridge, exec-agent round trip | yes | PASS |
 | 5 | virtio-net to gvproxy + port forward | yes | PASS |
-| 6 | TSI | no | OPEN (WIN-70) — TCP-after-DNS bug fixed by patch 0001 (20/20); parallel stress rerun pending |
+| 6 | TSI | no | PASS (WIN-70, patch 0001) — 20/20 sequential, 300/300 parallel |
 | 7 | virtio-fs from NTFS | no | OPEN (WIN-71) — no symlinks without privilege, case collisions; `git status` 10k files 12.5 s cold |
 | 8 | pause by thread suspend | no | OPEN (WIN-72) — guest clock lags by the pause length |
 
 ### Architecture: GO — spike: NOT FINISHED
 
-Items 6–8 are OPEN and must reach PASS before W1 is done (AGENTS.md).
+Items 7–8 are OPEN and must reach PASS before W1 is done (AGENTS.md).
 
 Every required check passes on libkrun `main` @ `f6f5811`, unpatched, run by a
 non-admin user at Medium integrity, with a ~0.94 s median boot to a shell
