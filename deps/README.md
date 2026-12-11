@@ -26,3 +26,51 @@ cdd7b73ea38ebdc2e8a1f8d1548af4fd88b2e4b7fad04e6901c3dd3d15cd59fe  krun.dll.lib
 ```bat
 powershell -ExecutionPolicy Bypass -File deps\build-libkrun.ps1 -OutDir C:\dev\out\libkrun
 ```
+
+## libkrunfw (`libkrunfw.dll`, production `-windows` kernel) — `build-libkrunfw.ps1` (WIN-19)
+
+| Input | Value |
+|---|---|
+| libkrunfw | tag `v6.0.0` (`0197bbc420fdeed30831065ee83bc7450e23db03`), ABI 6 |
+| Kernel | `libkrun/linux` branch `libkrunfw-linux-7.3.x` @ `546a7ae2603ff0771c3f0f1cfc88d2c0beebf4fb` (Linux 7.3.6), config `config-libkrunfw-windows_x86_64` |
+| Patches | `libkrunfw/patches/0001` — no PE link timestamp (reproducible DLL) |
+| Build host | Alpine v3.25 chroot inside a libkrun (WHP) guest on Windows: `libkrunfw/build-in-guest.sh`, `make OS=Windows` (MinGW) |
+
+No Linux host and no admin: the script boots a throwaway guest with the
+runner (`spike/boot` `boot.exe` today, `nanosb-win-vmm` from W6), a sparse
+12 GiB scratch disk and gvproxy networking. ~13.5 min on 4 vCPUs.
+
+Expected output (two builds identical, 2026-12-11, Windows 11 VM, normal user):
+
+```
+7f14a1bed8f3e53b95735b136db05b9b3b931573a84a09aa593b64e613410857  libkrunfw.dll
+083489e75c8948caf19fd0881a0e9b91265d4c48cc7c86ddda63ba7e1896de64  kernel.config
+```
+
+**LGPL boundary.** libkrun loads the kernel at run time with
+`LoadLibrary("libkrunfw.dll")` (basename, standard DLL search order: the
+executable's directory first) and calls `krunfw_get_kernel`. Nothing links
+against it: ship it as a separate, replaceable file next to the VMM
+executable.
+
+```bat
+powershell -ExecutionPolicy Bypass -File deps\build-libkrunfw.ps1 -Runner <boot.exe> -RootImage <alpine rootfs.ext4> -Gvproxy <gvproxy.exe> -OutDir C:\dev\out\libkrunfw
+```
+
+## gvproxy (`gvproxy.exe`) — `build-gvproxy.ps1` (WIN-20)
+
+| Input | Value |
+|---|---|
+| gvisor-tap-vsock | tag `v0.9.1` @ `e161590892af8049457a588201bead5788f604fc` |
+| Go | `go1.26.12` windows/amd64 zip from go.dev, SHA-256 `9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4` (unpacked into the work dir) |
+| Flags | upstream `gvproxy-windows` target: `-s -w -X …gitVersion=v0.9.1 -H=windowsgui`, plus `-trimpath -buildid=`, `CGO_ENABLED=0` |
+
+Expected output (two builds identical, 2026-12-11, Windows 11 VM, normal user):
+
+```
+a75c63ab2bf42b715b07cd08394833dde8be46365f07c2d17351aaea00c8b7f2  gvproxy.exe
+```
+
+```bat
+powershell -ExecutionPolicy Bypass -File deps\build-gvproxy.ps1 -OutDir C:\dev\out\gvproxy
+```
