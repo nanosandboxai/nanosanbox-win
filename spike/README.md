@@ -130,10 +130,18 @@ busybox has no `mke2fs`, so building the image inside a guest was not an option.
 call C:\dev\spike\build.cmd
 :: run (as the normal user: scripts/vm/vm-exec.sh --as user)
 C:\dev\spike\bin\boot.exe run --vcpus 2 --ram 1024 -- "uname -a; nproc; echo SPIKE_OK"
-cmd /v:on /c C:\dev\spike\matrix1.cmd   :: bench, vCPUs, block, console
-cmd /v:on /c C:\dev\spike\matrix2.cmd   :: vsock + exec-agent, gvproxy + forward, TSI
-cmd /v:on /c C:\dev\spike\matrix3.cmd   :: virtio-fs, pause, TSI by IP
+cmd /c C:\dev\spike\full-matrix.cmd     :: checks 1-8, production kernel (bin-prod)
+:: individual items: win70.cmd (TSI stress), win71.cmd (virtio-fs), win72.cmd (pause)
 ```
+
+`build.cmd` first resets `C:\dev\spike\libkrun` to the pinned commit and
+applies `deps/libkrun-patches/*.patch` (`apply-patches.cmd`). The production
+`libkrunfw.dll` (-windows config) is built once with `build-krunfw.cmd`
+(kernel compiled in a libkrun guest, `deps/libkrunfw/build-in-guest.sh`) into
+`C:\dev\spike\krunfw-win`; `full-matrix.cmd` and `win72.cmd` copy it with
+`boot.exe` into `C:\dev\spike\bin-prod`. `matrix1*.cmd`, `matrix2.cmd` and
+`matrix3*.cmd` are the first, unpatched run (shim kernel); `matrix3.cmd`'s
+pause step predates the probe-based `boot pause` and no longer runs.
 
 Images and the run directory need `BUILTIN\Users` modify rights
 (`icacls C:\dev\spike\img /grant *S-1-5-32-545:(OI)(CI)M /T`), as the user

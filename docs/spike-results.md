@@ -5,7 +5,7 @@ Part A). Question: can libkrun's Windows Hypervisor Platform backend on
 upstream `main` carry nanosandbox on Windows 11 x64? Exact build steps, inputs
 and hashes: [`spike/README.md`](../spike/README.md). Run date: 2026-12-11.
 
-**Status: NOT FINISHED.** Items 6–8 (WIN-70..72) now pass individually with our patches; the full matrix 1–8 must be re-run on the patched build (libkrun + patches 0001–0003) as the normal user before the spike is done.
+**Status: DONE.** All eight checks PASS on the patched build (libkrun `f6f5811` + `deps/libkrun-patches/0001–0003`) with the production `libkrunfw.dll`, run as the normal user — see "Full matrix re-run" below. Items 6–8 were OPEN after the first run and were fixed under WIN-70, WIN-71, WIN-72.
 
 ## Machine
 
@@ -96,8 +96,9 @@ the VMM (cold read of the 24 MB kernel DLL); later boots build the VMM in ~55 ms
 
 ## WIN-8: device matrix
 
-All runs `--as user` (Medium integrity). Scripts: `spike/vm/matrix1*.cmd`,
-`matrix2.cmd`, `matrix3*.cmd`; guest scripts in `spike/guest/`.
+All runs `--as user` (Medium integrity). First run (unpatched, shim kernel):
+`spike/vm/matrix1*.cmd`, `matrix2.cmd`, `matrix3*.cmd`. Final run:
+`spike/vm/full-matrix.cmd`. Guest scripts in `spike/guest/`.
 
 | # | Check | Req. | Result |
 |---|---|---|---|
@@ -352,29 +353,56 @@ Both parts are needed.
 | 7 | virtio-fs from NTFS | no | PASS (WIN-71) — symlinks, case-distinct names, chmod, `git status` warm 0.23–0.40 s |
 | 8 | pause by thread suspend | no | PASS (WIN-72) — guest within 11 ms of host after each of 10 pauses |
 
-### Architecture: GO — spike: NOT FINISHED
+### Architecture: GO — spike: DONE
 
-The full matrix 1–8 re-run on the patched build is OPEN (AGENTS.md).
+The five required checks passed on libkrun `main` @ `f6f5811` unpatched (first
+run, ~0.94 s median boot); items 6–8 needed patches 0001–0003, the
+production kernel and the share setup in `boot`. All eight pass together on
+that build, as a non-admin user at Medium integrity. The WHP driver (W3/W4
+plans) can be planned on this basis.
 
-Every required check passes on libkrun `main` @ `f6f5811`, unpatched, run by a
-non-admin user at Medium integrity, with a ~0.94 s median boot to a shell
-command. The WHP driver (W3/W4 plans) can be planned on this basis.
+### Full matrix re-run (patched build, production kernel)
+
+`spike/vm/full-matrix.cmd`, one run, `--as user` (`Mandatory Label\Medium
+Mandatory Level`), `C:\dev\spike\bin-prod` = `boot.exe` built on libkrun
+`f6f5811` + patches 0001–0003 and `libkrunfw.dll` SHA-256 `74cda7fc…310d`
+(production config, kernel 7.3.6):
+
+| # | Check | Result |
+|---|---|---|
+| 1 | virtio-blk ro root + rw data disk | PASS: `ROOT_IS_READ_ONLY`, `WROTE`/`READ spike-data-3b85b44f-…` across two boots; boot median 867 ms over 5 runs |
+| 2 | 1 / 2 / 4 / 8 vCPU | PASS: `NPROC=1/2/4/8` |
+| 3 | console on pipe handles | PASS: `hello-from-host-pipe` echoed |
+| 4 | vsock + exec-agent | PASS: `AGENT_OK exit=0 rtt_ms=4` |
+| 5 | virtio-net + gvproxy + forward | PASS: `WGET_EXIT=0`, `HOST_FETCH 3 ms: HTTP/1.0 200 OK ... GUEST8080` |
+| 6 | TSI | PASS: `SEQ_RESULT nslookup+wget ok=20/20`, workers 6 × `50/50`, no WARN/ERROR |
+| 7 | virtio-fs from NTFS | PASS: symlinks (rel/abs/`..`/dir) + remount, case-distinct names, `chmod` 755, `git status` warm 0.34 / 0.28 s |
+| 8 | pause 10 × 10 s | PASS: `PAUSE_SUMMARY cycles_ok=10/10 ... first=0.004 after_3s=0.011` |
+
+The `Failed to sync block data on drop.` error noted under item 1 still
+appears at exit (read-only root disk); data written in boot 1 is read back
+in boot 2.
 
 Items the next plans must carry:
 
 1. **Toolchain**: libkrun `main` needs current stable Rust (1.100.1 used);
    1.94.0 does not compile it. Bump nanosandbox's toolchain in W4.
 2. **Kernel DLL**: build `libkrunfw.dll` from the `-windows` config with
-   `make OS=Windows` in CI (W3) and verify the guest uses
-   `hyperv_clocksource_tsc_page`; the spike's Linux-config kernel runs on
-   `refined-jiffies`. Load it from the application directory only.
+   `make OS=Windows` in CI (W3); the spike builds it on the VM inside a
+   libkrun guest (`deps/libkrunfw/build-in-guest.sh`, with the musl
+   objtool `SIGSTKSZ` and codeload 429 workarounds). The guest must use
+   `hyperv_clocksource_tsc_page` (WIN-72 depends on it). Load it from the
+   application directory only.
 3. **libkrun is unreleased**: pin a commit; the C API is generated and
    changes with it. Consuming libkrun as a Rust crate (static link) is the
-   simplest route for the Rust runtime.
+   simplest route for the Rust runtime. Carry `deps/libkrun-patches/`
+   0001–0003 until merged upstream.
 4. **Read-only base images** must be mounted `ro,noload` (or kept clean).
 5. **Pause/resume**: no `VmmHandle::pause` on Windows yet; process suspend
-   works but the guest clock needs a resync afterwards.
-6. Optional paths with upstream fixes: TSI connect-after-DNS (`handle already
-   registered`, ~1 day), virtio-fs symlinks/case on NTFS (days).
+   works; guest time needs the vsock device + krun-init `timesync`
+   (patch 0003) and the production kernel.
+6. **virtio-fs shares**: the runtime must prepare the share like
+   `spike/boot/src/share.rs` (per-directory case sensitivity, delete-child
+   self-grant when needed) before exposing it.
 7. vsock host endpoints are AF_UNIX only (≤107-byte paths); named pipes stay
    on the client side of the runtime.
