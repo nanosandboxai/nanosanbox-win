@@ -13,9 +13,13 @@ Run on Windows 11 x64 as a normal user (no admin). Outputs go to `deps/out/`
 | Features | `blk,net,ffi` |
 | Toolchain | Rust 1.100.1 + `x86_64-unknown-linux-musl` target, LLVM 23.1.7 (`C:\llvm`), VS 2022 Build Tools |
 
-Reproducible (`/Brepro`, remapped paths). Expected output, identical across
-builds in different directories and from either source URL (verified
-2026-12-11 on the Windows 11 test VM as the normal user):
+Reproducible (`/Brepro`, remapped paths) for a given build environment: the
+MSVC linker and Windows SDK versions are part of the input. Expected output
+on the Windows 11 test VM (VS 2022 Build Tools; identical across build
+directories and from either source URL, verified 2026-12-11 as the normal
+user). GitHub's `windows-latest` image has a different MSVC toolset and so
+gives a different, equally reproducible hash; the release notes record the
+hashes of the files actually shipped.
 
 ```
 4d26daf584a70590b182a25b2708d02b4ce23a863ad043dafdb898710cf8513f  krun.dll

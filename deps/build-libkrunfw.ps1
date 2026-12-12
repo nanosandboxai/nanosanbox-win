@@ -48,6 +48,10 @@ param(
 $ErrorActionPreference = 'Continue'
 Set-StrictMode -Version Latest
 
+# Absolute paths: tools below run from other directories (Push-Location).
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+$WorkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir)
+
 foreach ($f in $Runner, $RootImage, $Gvproxy) {
   if (-not (Test-Path -PathType Leaf $f)) { throw "missing: $f" }
 }

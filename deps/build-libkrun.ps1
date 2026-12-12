@@ -38,6 +38,10 @@ param(
 $ErrorActionPreference = 'Continue'
 Set-StrictMode -Version Latest
 
+# Absolute paths: tools below run from other directories (Push-Location).
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+$WorkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir)
+
 # ---- Pinned inputs ---------------------------------------------------------
 $Features = 'blk,net,ffi'
 $Patches = @(if (-not $NoPatches) { Get-ChildItem -Path (Join-Path $PSScriptRoot 'libkrun-patches') -Filter '*.patch' | Sort-Object Name })
@@ -98,6 +102,11 @@ Copy-Item (Join-Path $rel 'krun.dll') $OutDir -Force
 Copy-Item (Join-Path $rel 'krun.dll.lib') $OutDir -Force
 Copy-Item (Join-Path $src 'include\libkrun.h') $OutDir -Force
 Copy-Item (Join-Path $src 'LICENSE') (Join-Path $OutDir 'LICENSE-libkrun.txt') -Force
+# Fail hard if an output is missing (errors above are non-terminating).
+foreach ($f in 'krun.dll', 'krun.dll.lib', 'libkrun.h', 'LICENSE-libkrun.txt') {
+  if (-not (Test-Path -PathType Leaf (Join-Path $OutDir $f))) { throw "missing output: $OutDir\$f" }
+}
+
 $files = 'krun.dll', 'krun.dll.lib', 'libkrun.h'
 $sums = foreach ($f in $files) {
   '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 (Join-Path $OutDir $f)).Hash.ToLower(), $f

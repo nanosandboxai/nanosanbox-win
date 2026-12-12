@@ -25,6 +25,10 @@ $ErrorActionPreference = 'Continue'
 Set-StrictMode -Version Latest
 $ProgressPreference = 'SilentlyContinue'
 
+# Absolute paths: tools below run from other directories (Push-Location).
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+$WorkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir)
+
 # ---- Pinned inputs ---------------------------------------------------------
 $Repo   = 'https://github.com/containers/gvisor-tap-vsock'
 $Tag    = 'v0.9.1'
@@ -74,6 +78,11 @@ try {
   Run $goExe @('build', '-trimpath', '-buildvcs=false', '-ldflags', $ldflags, '-o', (Join-Path $OutDir 'gvproxy.exe'), './cmd/gvproxy')
 } finally { Pop-Location }
 Copy-Item (Join-Path $src 'LICENSE') (Join-Path $OutDir 'LICENSE-gvproxy.txt') -Force
+
+# Fail hard if an output is missing (errors above are non-terminating).
+foreach ($f in 'gvproxy.exe', 'LICENSE-gvproxy.txt') {
+  if (-not (Test-Path -PathType Leaf (Join-Path $OutDir $f))) { throw "missing output: $OutDir\$f" }
+}
 
 $sum = '{0}  gvproxy.exe' -f (Get-FileHash -Algorithm SHA256 (Join-Path $OutDir 'gvproxy.exe')).Hash.ToLower()
 Set-Content -Path (Join-Path $OutDir 'SHA256SUMS') -Value $sum -Encoding ascii
