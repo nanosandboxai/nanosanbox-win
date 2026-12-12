@@ -35,20 +35,31 @@ Write-Host "removed $(@($rec.files).Count) files from $($rec.bin)"
 
 if ($rec.added_path) {
   $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-  $parts = @(if ($userPath) { $userPath -split ';' | Where-Object { $_ -and $_ -ne $rec.bin } })
-  [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+  if (-not $userPath) { $userPath = '' }
+  $suffix = if ($rec.PSObject.Properties['path_suffix']) { $rec.path_suffix } else { $null }
+  if ($suffix -and $userPath.EndsWith($suffix)) {
+    # Unchanged since install: undo exactly what was appended.
+    $newPath = $userPath.Substring(0, $userPath.Length - $suffix.Length)
+  } else {
+    # Edited since install: drop only our entry, keep everything else as is.
+    $newPath = (($userPath -split ';') | Where-Object { $_ -ne $rec.bin }) -join ';'
+  }
+  [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
   Write-Host "removed $($rec.bin) from the user PATH"
 }
 
 Remove-Item -Force $record
+$marker = Join-Path $rec.home '.nanosb-created'
 if ($RemoveData) {
-  if ($rec.created_home) {
+  if (Test-Path $marker) {
     Remove-Item -Recurse -Force $rec.home
     Write-Host "removed $($rec.home)"
   } else {
     Write-Warning "$($rec.home) existed before install; left in place"
   }
-} elseif ((Test-Path $home_) -and -not (Get-ChildItem -Force $home_)) {
-  Remove-Item -Force $home_
+} elseif (Test-Path $rec.home) {
+  # Nothing left but our marker: remove the empty home.
+  $left = @(Get-ChildItem -Force $rec.home | Where-Object { $_.Name -ne '.nanosb-created' })
+  if (-not $left) { Remove-Item -Recurse -Force $rec.home }
 }
 Write-Host 'nanosandbox uninstalled.'

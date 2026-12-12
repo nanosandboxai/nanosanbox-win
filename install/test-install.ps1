@@ -30,6 +30,17 @@ Compress-Archive -Path (Join-Path $rel '*') -DestinationPath $zip
 $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
 $env:NANOSB_HOME = Join-Path $work 'home'
 try {
+  # 0. -RemoveData never deletes a home that existed before the install.
+  $pre = Join-Path $work 'prehome'
+  New-Item -ItemType Directory -Force (Join-Path $pre 'mine') | Out-Null
+  $env:NANOSB_HOME = $pre
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'install.ps1') -Source $zip -EnableHypervisorPlatform No | Out-Null
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1') -RemoveData | Out-Null
+  Assert (Test-Path (Join-Path $pre 'mine')) '-RemoveData deleted a pre-existing home'
+  Assert (-not (Test-Path (Join-Path $pre 'bin'))) 'bin left in pre-existing home'
+  Assert ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $pathBefore) 'user PATH not restored (pre-existing home)'
+  $env:NANOSB_HOME = Join-Path $work 'home'
+
   # 1. A tampered release is refused before anything is installed.
   $bad = Join-Path $work 'bad'
   Copy-Item -Recurse $rel $bad
@@ -71,6 +82,15 @@ try {
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1') -RemoveData
   Assert (-not (Test-Path $env:NANOSB_HOME)) 'home left behind with -RemoveData'
   Assert ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $pathBefore) 'user PATH not restored after -RemoveData'
+  # 5. Same round trip with a user PATH that has no trailing ';' (and with one).
+  foreach ($variant in @($pathBefore.TrimEnd(';'), ($pathBefore.TrimEnd(';') + ';'))) {
+    [Environment]::SetEnvironmentVariable('Path', $variant, 'User')
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'install.ps1') -Source $zip -EnableHypervisorPlatform No | Out-Null
+    Assert ((([Environment]::GetEnvironmentVariable('Path', 'User')) -split ';') -contains $binDir) "bin not added for PATH '$variant'"
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1') -RemoveData | Out-Null
+    $got = [Environment]::GetEnvironmentVariable('Path', 'User')
+    Assert ($got -eq $variant) "PATH '$variant' came back as '$got'"
+  }
   Write-Host 'INSTALL_TEST_OK'
 } finally {
   [Environment]::SetEnvironmentVariable('Path', $pathBefore, 'User')

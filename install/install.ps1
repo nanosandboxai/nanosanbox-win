@@ -67,8 +67,13 @@ try {
   if (-not $files) { throw "no bin\ files listed in SHA256SUMS" }
 
   # ---- Copy -------------------------------------------------------------------
+  # A marker, not the install record, says the home is ours: it survives a
+  # plain uninstall (which keeps user data), so a later -RemoveData still
+  # knows the directory did not exist before nanosandbox.
+  $marker = Join-Path $home_ '.nanosb-created'
   $createdHome = -not (Test-Path $home_)
   New-Item -ItemType Directory -Force -Path $bin | Out-Null
+  if ($createdHome) { Set-Content -Path $marker -Value 'created by install.ps1' -Encoding ascii }
   $previous = @()
   if (Test-Path $record) { $previous = @((Get-Content $record -Raw | ConvertFrom-Json).files) }
   foreach ($f in $files) { Copy-Item -Force (Join-Path $root "bin\$f") (Join-Path $bin $f) }
@@ -78,12 +83,16 @@ try {
 }
 
 # ---- User PATH ------------------------------------------------------------------
+# The exact text appended is recorded, so uninstall restores the value byte
+# for byte (other entries, empty entries and a trailing ';' untouched).
 $addedPath = $false
+$pathSuffix = $null
 if (-not $NoPath) {
   $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-  $parts = @(if ($userPath) { $userPath -split ';' | Where-Object { $_ } })
-  if ($parts -notcontains $bin) {
-    [Environment]::SetEnvironmentVariable('Path', (($parts + $bin) -join ';'), 'User')
+  if (-not $userPath) { $userPath = '' }
+  if (($userPath -split ';') -notcontains $bin) {
+    $pathSuffix = if ($userPath -eq '' -or $userPath.EndsWith(';')) { $bin } else { ";$bin" }
+    [Environment]::SetEnvironmentVariable('Path', $userPath + $pathSuffix, 'User')
     $addedPath = $true
     Write-Host "added $bin to the user PATH (new terminals pick it up)"
   }
@@ -97,7 +106,8 @@ $rec = [ordered]@{
   bin         = $bin
   files       = @(($previous + $files) | Sort-Object -Unique)
   added_path  = [bool]($addedPath -or ($prevRec -and $prevRec.added_path))
-  created_home = [bool]($createdHome -or ($prevRec -and $prevRec.created_home))
+  path_suffix = if ($addedPath) { $pathSuffix } elseif ($prevRec -and $prevRec.PSObject.Properties['path_suffix']) { $prevRec.path_suffix } else { $null }
+  created_home = [bool](Test-Path (Join-Path $home_ '.nanosb-created'))
   installed_at = (Get-Date).ToUniversalTime().ToString('o')
 }
 $rec | ConvertTo-Json | Set-Content -Path $record -Encoding ascii
