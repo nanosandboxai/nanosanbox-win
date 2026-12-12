@@ -5,7 +5,7 @@
 .DESCRIPTION
   Packs -Bin into a release-layout zip, serves it on http://localhost, writes
   the manifests with New-WingetManifest.ps1, then: winget validate, winget
-  install --manifest (user scope), runs every command through winget's
+  install --manifest, runs every command through winget's
   alias, checks the DLLs sit next to the real executable, winget uninstall,
   and checks the aliases are gone. Prints WINGET_TEST_OK on success.
 
@@ -51,7 +51,7 @@ try {
   WG validate --manifest $m
   Assert ($wgExit -eq 0) "winget validate failed ($wgExit)"
 
-  WG install --manifest $m --scope user --accept-package-agreements --accept-source-agreements --ignore-local-archive-malware-scan
+  WG install --manifest $m --accept-package-agreements --accept-source-agreements
   Assert ($wgExit -eq 0) "winget install failed ($wgExit)"
 
   # New aliases are on the user PATH (or in the Links dir) for new processes.
@@ -76,7 +76,7 @@ try {
     Assert ($LASTEXITCODE -eq 0) "nanosb --version via alias exited $LASTEXITCODE"
   }
 
-  WG uninstall --manifest $m --scope user
+  WG uninstall --manifest $m
   Assert ($wgExit -eq 0) "winget uninstall failed ($wgExit)"
   foreach ($e in $exes) { Assert (-not (Test-Path (Join-Path $links "$e.exe"))) "alias $e left behind" }
   Write-Host 'WINGET_TEST_OK'

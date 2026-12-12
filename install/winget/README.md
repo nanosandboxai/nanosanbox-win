@@ -2,7 +2,7 @@
 
 `nanosandbox` ships to winget as **`NanosandboxAI.Nanosandbox`**: the release
 zip installed as a `zip` installer with nested `portable` commands, per-user
-scope, no admin. Every `bin\*.exe` in the zip becomes a command alias
+no admin). Every `bin\*.exe` in the zip becomes a command alias
 (`nanosb`, `nanosb-win-setup`). The DLLs and `krun-init` stay next to the
 executables in the package directory.
 

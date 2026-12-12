@@ -5,7 +5,7 @@
 
 .DESCRIPTION
   The package is the release zip installed as a winget "zip" installer with
-  nested "portable" commands, per-user scope (no admin). Every *.exe under
+  nested "portable" commands (portable installs are per user, no admin). Every *.exe under
   the zip's bin\ becomes a command alias; the DLLs and krun-init stay next to
   them in the package directory. The installer SHA-256 is computed from the
   zip, so the manifest always matches the file at -Url.
@@ -59,7 +59,6 @@ Write-Manifest "$PackageIdentifier.installer.yaml" 'installer' (@(
   'NestedInstallerType: portable'
   'NestedInstallerFiles:'
 ) + $nested + @(
-  'Scope: user'
   'MinimumOSVersion: 10.0.22000.0'
   'Installers:'
   '  - Architecture: x64'
