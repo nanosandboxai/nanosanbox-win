@@ -128,6 +128,12 @@ fn write_layers(dir: &Path) -> Vec<PathBuf> {
         ("l2.tar.zst", zstd_multi_frame(&layer2())),
         ("l3.tar", layer3(&deep)),
     ];
+    // For cross-checking with an independent reference implementation.
+    if let Some(keep) = std::env::var_os("NANOSB_EXT4_DUMP_LAYERS") {
+        for (n, d) in &layers {
+            std::fs::write(Path::new(&keep).join(n), d).unwrap();
+        }
+    }
     layers
         .iter()
         .map(|(n, d)| {
