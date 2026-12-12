@@ -23,6 +23,7 @@ pub mod manifest;
 mod oci;
 pub mod reader;
 mod sparse;
+pub use sparse::{copy_sparse, data_ranges};
 mod writer;
 mod xattr;
 
