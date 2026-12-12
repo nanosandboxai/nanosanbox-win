@@ -22,7 +22,7 @@
 mod api;
 mod sidecar;
 
-pub use api::{ApiClient, Forward, Protocol};
+pub use api::{dns_zones_for, ApiClient, DnsRecord, DnsZone, Forward, Protocol};
 pub use sidecar::{Gvproxy, GvproxyConfig};
 
 use std::net::SocketAddr;

@@ -1,8 +1,9 @@
-//! Client for gvproxy's forwarder HTTP API over its AF_UNIX `-listen` socket
-//! (`/services/forwarder/{all,expose,unexpose}`).
+//! Client for gvproxy's HTTP API over its AF_UNIX `-listen` socket: the
+//! forwarder (`/services/forwarder/{all,expose,unexpose}`) and the DNS
+//! server's zones (`/services/dns/add`).
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -48,6 +49,69 @@ struct UnexposeRequest<'a> {
     protocol: Protocol,
 }
 
+/// A name gvproxy's DNS server answers inside a zone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DnsRecord {
+    pub name: String,
+    pub ip: Ipv4Addr,
+}
+
+/// A DNS zone served by gvproxy (`types.Zone`): `name` is fully qualified
+/// (ends with `.`); a query for `<record>.<name>` gets the record's address,
+/// any other name in the zone gets `default_ip` (or NXDOMAIN without one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DnsZone {
+    pub name: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<DnsRecord>,
+    #[serde(rename = "defaultIP", skip_serializing_if = "Option::is_none")]
+    pub default_ip: Option<Ipv4Addr>,
+}
+
+/// Zones that make each `name` (and every name below it) resolve to its
+/// address: a zone for `name` itself with a default address (the names below
+/// it) and a record in the parent zone (the name itself; gvproxy matches a
+/// zone by suffix, so a zone never answers its own apex). A single-label name
+/// has no parent zone and only gets the first.
+pub fn dns_zones_for<'a>(names: impl IntoIterator<Item = (&'a str, Ipv4Addr)>) -> Vec<DnsZone> {
+    let mut zones: Vec<DnsZone> = Vec::new();
+    let mut add =
+        |zone: String, record: Option<DnsRecord>, default_ip: Option<Ipv4Addr>| match zones
+            .iter_mut()
+            .find(|z| z.name.eq_ignore_ascii_case(&zone))
+        {
+            Some(z) => {
+                z.records.extend(record);
+                if default_ip.is_some() {
+                    z.default_ip = default_ip;
+                }
+            }
+            None => zones.push(DnsZone {
+                name: zone,
+                records: record.into_iter().collect(),
+                default_ip,
+            }),
+        };
+    for (name, ip) in names {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        add(format!("{name}."), None, Some(ip));
+        if let Some((label, parent)) = name.split_once('.') {
+            add(
+                format!("{parent}."),
+                Some(DnsRecord {
+                    name: label.to_string(),
+                    ip,
+                }),
+                None,
+            );
+        }
+    }
+    zones
+}
+
 /// Client for one gvproxy API socket.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -88,6 +152,13 @@ impl ApiClient {
         })
         .map_err(|e| Error::Invalid(e.to_string()))?;
         self.call("unexpose", "POST", "/services/forwarder/unexpose", &body)
+            .map(drop)
+    }
+
+    /// Add (or replace) a zone in gvproxy's DNS server.
+    pub fn add_dns_zone(&self, zone: &DnsZone) -> Result<()> {
+        let body = serde_json::to_vec(zone).map_err(|e| Error::Invalid(e.to_string()))?;
+        self.call("dns add", "POST", "/services/dns/add", &body)
             .map(drop)
     }
 
@@ -161,6 +232,43 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_zones_cover_the_name_and_below() {
+        let ip = Ipv4Addr::new(10, 0, 0, 7);
+        let other = Ipv4Addr::new(10, 0, 0, 8);
+        let z = dns_zones_for([
+            ("db.internal", ip),
+            ("cache.internal.", other),
+            ("solo", ip),
+        ]);
+        assert_eq!(z.len(), 4);
+        assert_eq!(z[0].name, "db.internal.");
+        assert_eq!(z[0].default_ip, Some(ip));
+        assert_eq!(z[1].name, "internal.");
+        assert_eq!(
+            z[1].records,
+            [
+                DnsRecord {
+                    name: "db".into(),
+                    ip
+                },
+                DnsRecord {
+                    name: "cache".into(),
+                    ip: other
+                }
+            ]
+        );
+        assert_eq!(z[1].default_ip, None);
+        assert_eq!(z[3].name, "solo.");
+        let json = serde_json::to_string(&z[0]).unwrap();
+        assert_eq!(json, r#"{"name":"db.internal.","defaultIP":"10.0.0.7"}"#);
+        let json = serde_json::to_string(&z[1]).unwrap();
+        assert!(
+            json.contains(r#""records":[{"name":"db","ip":"10.0.0.7"}"#),
+            "{json}"
+        );
+    }
 
     #[test]
     fn request_has_length_and_json_type() {
