@@ -73,6 +73,7 @@ Push-Location $src
 try {
   Run $goExe @('build', '-trimpath', '-buildvcs=false', '-ldflags', $ldflags, '-o', (Join-Path $OutDir 'gvproxy.exe'), './cmd/gvproxy')
 } finally { Pop-Location }
+Copy-Item (Join-Path $src 'LICENSE') (Join-Path $OutDir 'LICENSE-gvproxy.txt') -Force
 
 $sum = '{0}  gvproxy.exe' -f (Get-FileHash -Algorithm SHA256 (Join-Path $OutDir 'gvproxy.exe')).Hash.ToLower()
 Set-Content -Path (Join-Path $OutDir 'SHA256SUMS') -Value $sum -Encoding ascii

@@ -13,12 +13,14 @@
     1. A sparse scratch disk (vdb) and a copy of the builder root disk (vda).
     2. The runner boots the guest with gvproxy networking and a virtio-fs share
        `out` = <OutDir>; libkrunfw/build-in-guest.sh runs inside it:
-       Alpine chroot on vdb, pinned libkrunfw tag + pinned libkrun/linux
-       commit, patches from deps/libkrunfw/patches, `make OS=Windows`.
+       Alpine chroot on vdb with the packages from libkrunfw/pins.env, then
+       libkrunfw/build-dll.sh (pinned libkrunfw tag + libkrun/linux commit,
+       patches from deps/libkrunfw/patches, `make OS=Windows`). The release
+       workflow runs the same build-dll.sh in an alpine container.
     3. <OutDir> receives libkrunfw.dll, kernel.config, SHA256SUMS, make.log,
        libkrunfw.commit, kernel.commit.
 
-  Pins live in build-in-guest.sh (LIBKRUNFW_TAG, KERNEL_COMMIT). The DLL is
+  Pins live in libkrunfw/pins.env. The DLL is
   loaded by libkrun at run time with LoadLibrary("libkrunfw.dll") and is never
   linked (LGPL-2.1 boundary): ship it as a separate file next to the VMM exe.
 
@@ -61,6 +63,8 @@ $OutDir = (Resolve-Path $OutDir).Path
 New-Item -ItemType Directory -Force -Path (Join-Path $OutDir 'patches') | Out-Null
 Get-ChildItem -Path $patchSrc -Filter '*.patch' -ErrorAction SilentlyContinue |
   Copy-Item -Destination (Join-Path $OutDir 'patches')
+# The guest reads the pins and the DLL build script from the share.
+Copy-Item (Join-Path $PSScriptRoot 'libkrunfw\pins.env'), (Join-Path $PSScriptRoot 'libkrunfw\build-dll.sh') -Destination $OutDir
 
 # Scratch disk: sparse file, so only what the build writes takes space.
 $scratch = Join-Path $WorkDir 'scratch.img'

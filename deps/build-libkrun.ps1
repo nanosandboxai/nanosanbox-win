@@ -97,6 +97,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Copy-Item (Join-Path $rel 'krun.dll') $OutDir -Force
 Copy-Item (Join-Path $rel 'krun.dll.lib') $OutDir -Force
 Copy-Item (Join-Path $src 'include\libkrun.h') $OutDir -Force
+Copy-Item (Join-Path $src 'LICENSE') (Join-Path $OutDir 'LICENSE-libkrun.txt') -Force
 $files = 'krun.dll', 'krun.dll.lib', 'libkrun.h'
 $sums = foreach ($f in $files) {
   '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 (Join-Path $OutDir $f)).Hash.ToLower(), $f
