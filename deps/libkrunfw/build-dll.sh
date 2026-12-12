@@ -6,12 +6,24 @@
 # workflow, so both produce the same DLL.
 #
 # Usage: build-dll.sh <out-dir>   (patches: <out-dir>/patches/*.patch)
-# Writes: libkrunfw.dll, kernel.config, SHA256SUMS, make.log,
-#         libkrunfw.commit, kernel.commit, kernel-tarball.sha256,
-#         linux-<branch>.tar.gz (the exact kernel source built, for GPL)
+# Writes: libkrunfw.dll, libkrunfw.docker-netfilter, kernel.config,
+#         SHA256SUMS, make.log, libkrunfw.commit, kernel.commit,
+#         kernel-tarball.sha256, linux-<branch>.tar.gz (the exact kernel
+#         source built, for GPL)
+#
+# Docker in the sandbox (Tier 1 dockerd, Tier 2 bridge networking) needs the
+# netfilter/bridge/NAT options upstream's -windows config leaves out. The
+# kernel config carries the same overlay as the macOS/Linux firmware build in
+# nanosandbox (enable-docker-netfilter.py, check-docker-netfilter-config.py
+# and write-netfilter-marker.sh, copied unchanged from its runtime/scripts/ci),
+# plus the *_LEGACY switches this kernel needs for the xtables tables (Linux
+# 6.17+ gates them behind NETFILTER_XTABLES_LEGACY; nanosandbox's 6.12 kernel
+# has no such options). The marker tells the runtime the firmware supports
+# Docker bridge networking (runtime::firmware::NETFILTER_MARKER).
 set -eux
 OUT=$(cd "$1" && pwd)
-. "$(dirname "$0")/pins.env"
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/pins.env"
 W=${WORK:-/root}
 mkdir -p "$W" && cd "$W"
 rm -rf src "linux" "linux-$KERNEL_BRANCH"
@@ -21,6 +33,12 @@ git -C src -c advice.detachedHead=false checkout -q "$LIBKRUNFW_TAG"
 [ "$(git -C src rev-parse HEAD)" = "$LIBKRUNFW_COMMIT" ] || { echo "libkrunfw tag moved"; exit 1; }
 cd src
 for p in "$OUT"/patches/*.patch; do [ -e "$p" ] && git apply "$p"; done
+KCONFIG=config-libkrunfw-windows_x86_64
+python3 "$HERE/enable-docker-netfilter.py" "$KCONFIG"
+for o in NETFILTER_XTABLES_LEGACY IP_NF_IPTABLES_LEGACY IP6_NF_IPTABLES_LEGACY; do
+  sed -i "/^# CONFIG_$o is not set\$/d; /^CONFIG_$o=/d" "$KCONFIG"
+  echo "CONFIG_$o=y" >> "$KCONFIG"
+done
 # The Makefile fetches the branch tarball from codeload.github.com, which
 # rate-limits (HTTP 429). Build the same tarball from a shallow git clone of
 # the pinned kernel commit instead.
@@ -49,7 +67,10 @@ echo "KERNEL_BUILD_SECONDS=$(( $(date +%s) - start ))"
 git rev-parse HEAD > "$OUT/libkrunfw.commit"
 cp libkrunfw.dll "$OUT/libkrunfw.dll"
 cp "linux-$KERNEL_BRANCH/.config" "$OUT/kernel.config"
+# olddefconfig must have kept every Docker option built in; then the marker.
+python3 "$HERE/check-docker-netfilter-config.py" --built "$OUT/kernel.config"
+bash "$HERE/write-netfilter-marker.sh" "$OUT/kernel.config" "$OUT/libkrunfw.docker-netfilter"
 cp LICENSE-LGPL-2.1-only "$OUT/LICENSE-libkrunfw-LGPL-2.1.txt"
 cp LICENSE-GPL-2.0-only "$OUT/LICENSE-linux-GPL-2.0.txt"
-cd "$OUT" && sha256sum libkrunfw.dll kernel.config | tee SHA256SUMS
-grep -E 'CONFIG_HYPERV(_TIMER)?=|CONFIG_TSI=|CONFIG_VIRTIO_FS=' kernel.config
+cd "$OUT" && sha256sum libkrunfw.dll libkrunfw.docker-netfilter kernel.config | tee SHA256SUMS
+grep -E 'CONFIG_HYPERV(_TIMER)?=|CONFIG_TSI=|CONFIG_VIRTIO_FS=|CONFIG_BRIDGE_NETFILTER=|CONFIG_NFT_COMPAT=' kernel.config

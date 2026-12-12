@@ -17,7 +17,8 @@
        libkrunfw/build-dll.sh (pinned libkrunfw tag + libkrun/linux commit,
        patches from deps/libkrunfw/patches, `make OS=Windows`). The release
        workflow runs the same build-dll.sh in an alpine container.
-    3. <OutDir> receives libkrunfw.dll, kernel.config, SHA256SUMS, make.log,
+    3. <OutDir> receives libkrunfw.dll, libkrunfw.docker-netfilter (the
+       Docker netfilter marker), kernel.config, SHA256SUMS, make.log,
        libkrunfw.commit, kernel.commit.
 
   Pins live in libkrunfw/pins.env. The DLL is
@@ -67,8 +68,12 @@ $OutDir = (Resolve-Path $OutDir).Path
 New-Item -ItemType Directory -Force -Path (Join-Path $OutDir 'patches') | Out-Null
 Get-ChildItem -Path $patchSrc -Filter '*.patch' -ErrorAction SilentlyContinue |
   Copy-Item -Destination (Join-Path $OutDir 'patches')
-# The guest reads the pins and the DLL build script from the share.
-Copy-Item (Join-Path $PSScriptRoot 'libkrunfw\pins.env'), (Join-Path $PSScriptRoot 'libkrunfw\build-dll.sh') -Destination $OutDir
+# The guest reads the pins, the DLL build script and the Docker netfilter
+# overlay scripts from the share.
+foreach ($f in 'pins.env', 'build-dll.sh', 'enable-docker-netfilter.py',
+               'check-docker-netfilter-config.py', 'write-netfilter-marker.sh') {
+  Copy-Item (Join-Path $PSScriptRoot "libkrunfw\$f") -Destination $OutDir
+}
 
 # Scratch disk: sparse file, so only what the build writes takes space.
 $scratch = Join-Path $WorkDir 'scratch.img'

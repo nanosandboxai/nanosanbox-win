@@ -7,7 +7,8 @@
   -In holds the three build outputs as directories `windows\libkrun`,
   `windows\gvproxy` and `libkrunfw` (the layout of the release workflow's
   downloaded artifacts). Writes to -OutDir:
-    deps-windows-amd64.zip         bin\ krun.dll libkrunfw.dll gvproxy.exe krun-init
+    deps-windows-amd64.zip         bin\ krun.dll libkrunfw.dll libkrunfw.docker-netfilter
+                                        gvproxy.exe krun-init
                                    lib\ krun.dll.lib   include\ libkrun.h
                                    licenses\   BUILDINFO.txt   SHA256SUMS
     deps-windows-amd64.zip.sha256
@@ -30,6 +31,7 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) "nanosb-deps-$([guid]::NewGuid())"
 $files = [ordered]@{
   'bin\krun.dll'                               = "$lk\krun.dll"
   'bin\libkrunfw.dll'                          = "$kf\libkrunfw.dll"
+  'bin\libkrunfw.docker-netfilter'             = "$kf\libkrunfw.docker-netfilter"
   'bin\gvproxy.exe'                            = "$gv\gvproxy.exe"
   'bin\krun-init'                              = "$lk\krun-init"
   'lib\krun.dll.lib'                           = "$lk\krun.dll.lib"

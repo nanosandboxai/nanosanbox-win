@@ -46,6 +46,7 @@ powershell -ExecutionPolicy Bypass -File deps\build-libkrun.ps1 -OutDir C:\dev\o
 | libkrunfw | tag `v6.0.0` (`0197bbc420fdeed30831065ee83bc7450e23db03`), ABI 6 |
 | Kernel | `libkrun/linux` branch `libkrunfw-linux-7.3.x` @ `546a7ae2603ff0771c3f0f1cfc88d2c0beebf4fb` (Linux 7.3.6), config `config-libkrunfw-windows_x86_64` |
 | Patches | `libkrunfw/patches/0001` — no PE link timestamp (reproducible DLL) |
+| Docker overlay | `libkrunfw/enable-docker-netfilter.py` on the config, plus `NETFILTER_XTABLES_LEGACY`, `IP_NF_IPTABLES_LEGACY`, `IP6_NF_IPTABLES_LEGACY` (Linux 6.17+ gates the xtables tables behind them); `check-docker-netfilter-config.py --built` on the resolved `.config`; `write-netfilter-marker.sh` writes `libkrunfw.docker-netfilter` |
 | Build host | Alpine v3.25 chroot inside a libkrun (WHP) guest on Windows: `libkrunfw/build-in-guest.sh`, `make OS=Windows` (MinGW) |
 
 No Linux host and no admin: the script boots a throwaway guest with the
@@ -58,6 +59,22 @@ Expected output (two builds identical, 2026-12-11, Windows 11 VM, normal user):
 7f14a1bed8f3e53b95735b136db05b9b3b931573a84a09aa593b64e613410857  libkrunfw.dll
 083489e75c8948caf19fd0881a0e9b91265d4c48cc7c86ddda63ba7e1896de64  kernel.config
 ```
+
+Docker build (2026-12-12, Windows 11 VM, normal user, 4 vCPUs):
+
+```
+0fc6f5d575334648ca750c1d5f13f5877e935c74eebea8c34aa611d4632edb52  libkrunfw.dll
+1b85922db95265b7b3fa3e90ed66229b6fb9d537a928aeba14aa316c704ad30b  libkrunfw.docker-netfilter
+b4238bb0ff66e7d58ebb6a5a18e0bd1d7ed20cb82a5015491ddfc84a5b5887e0  kernel.config
+```
+
+**Docker in the sandbox.** The kernel carries the same netfilter/bridge/NAT
+overlay as nanosandbox's macOS/Linux firmware (the three scripts in
+`libkrunfw/` are copied unchanged from nanosandbox `runtime/scripts/ci/`;
+keep them in sync). The build fails unless every option ends up built in,
+then writes `libkrunfw.docker-netfilter` (content: the kernel version). The
+deps zip ships it next to `libkrunfw.dll` in `bin\`; the runtime advertises
+`docker_bridge` only when it sits beside the DLL it loads.
 
 **LGPL boundary.** libkrun loads the kernel at run time with
 `LoadLibrary("libkrunfw.dll")` (basename, standard DLL search order: the
