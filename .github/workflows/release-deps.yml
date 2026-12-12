@@ -2,8 +2,8 @@ name: Release Windows dependencies
 
 # Builds the native dependencies of the Windows backend from pinned sources
 # and, on a `deps-v*` tag, publishes deps-windows-amd64.zip with checksums.
-# Manual runs (workflow_dispatch) build and upload the same files as a
-# workflow artifact without publishing.
+# Pull requests touching deps/ and manual runs build and upload the same
+# files as a workflow artifact without publishing.
 #
 # libkrunfw.dll is built on ubuntu-latest in an alpine container with the
 # same script and packages as deps/build-libkrunfw.ps1 uses on Windows
@@ -14,6 +14,9 @@ name: Release Windows dependencies
 on:
   push:
     tags: ['deps-v*']
+  # PRs that touch the builds run everything except publishing.
+  pull_request:
+    paths: ['deps/**', '.github/workflows/release-deps.yml']
   workflow_dispatch:
 
 permissions:
