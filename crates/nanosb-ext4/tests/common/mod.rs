@@ -17,7 +17,23 @@ fn tool(var: &str) -> Option<PathBuf> {
 }
 
 /// Run `e2fsck -fn` and assert it reports the image clean (exit 0).
+///
+/// With `NANOSB_EXT4_KEEP_DIR` set, the image is also copied there (named
+/// after the test thread plus a counter) so it can be checked elsewhere, e.g.
+/// on Windows by `e2fsck` in a Linux guest (`scripts/fsck-kept.sh`).
 pub fn assert_fsck_clean(img: &Path) {
+    if let Some(keep) = std::env::var_os("NANOSB_EXT4_KEEP_DIR").filter(|v| !v.is_empty()) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let name = std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .replace("::", "-");
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dst = Path::new(&keep).join(format!("{}-{n}-{name}.ext4", std::process::id()));
+        std::fs::create_dir_all(&keep).expect("create NANOSB_EXT4_KEEP_DIR");
+        std::fs::copy(img, &dst).expect("keep image");
+    }
     let Some(e2fsck) = tool("NANOSB_E2FSCK") else {
         return;
     };

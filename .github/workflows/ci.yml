@@ -1,7 +1,10 @@
 name: CI
 
-# Windows-only repository: every job runs on Windows (user decision,
-# 2026-12-11 — macOS/Linux behaviour and CI live in the nanosandbox repo).
+# Windows-only repository: the code is built and tested on Windows (user
+# decision 2026-12-11: macOS/Linux behaviour and CI live in the nanosandbox
+# repo). The one Linux job only runs e2fsck, as a tool host, on the ext4
+# images the Windows job produced (e2fsprogs does not exist for Windows;
+# same rule as the libkrunfw.dll build host, user decision 2026-12-12).
 
 on:
   push:
@@ -32,4 +35,32 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: test
+        env:
+          NANOSB_EXT4_KEEP_DIR: ${{ runner.temp }}/ext4-images
         run: cargo test --workspace --locked
+      - name: Upload the ext4 images the tests built
+        uses: actions/upload-artifact@v4
+        with:
+          name: ext4-images-windows
+          path: ${{ runner.temp }}/ext4-images/
+          if-no-files-found: error
+
+  ext4-fsck:
+    name: e2fsck -fn on the Windows-built ext4 images
+    needs: rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ext4-images-windows
+          path: images
+      - name: e2fsck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq e2fsprogs
+          n=0; bad=0
+          for img in images/*.ext4; do
+            n=$((n + 1))
+            if e2fsck -fn "$img"; then echo "CLEAN $img"; else bad=$((bad + 1)); echo "::error::not clean: $img"; fi
+          done
+          echo "images=$n bad=$bad"
+          test "$n" -gt 0 && test "$bad" -eq 0
