@@ -660,3 +660,94 @@ fn virtio_net_to_gvproxy() {
     assert!(out.contains("inet 192.168.127.2"), "{out:?}");
     assert!(out.contains("default via 192.168.127.1"), "{out:?}");
 }
+
+/// WIN-36 end to end: the guest reaches the internet through gvproxy (DNS
+/// via the gateway, then HTTP), and a host port exposed on 127.0.0.1 reaches
+/// a guest listener; after `unexpose` the host port is closed.
+#[test]
+#[cfg_attr(not(nanosb_live), ignore = "boots a VM: build with NANOSB_LIVE_VM=1")]
+fn guest_internet_and_port_forward() {
+    use std::io::Read as _;
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let f = fixture();
+    let gv = nanosb_win_net::Gvproxy::start(&nanosb_win_net::GvproxyConfig::new(
+        env_path("NANOSB_DEPS_DIR").join("gvproxy.exe"),
+        f.dir.path().join("net"),
+    ))
+    .unwrap();
+    // Internet first, then serve one line on :8080 until the host has read it.
+    let mut s = f.spec(
+        "echo RESOLV_BEGIN; ls -la /etc/resolv.conf 2>&1; cat /etc/resolv.conf 2>&1; echo RESOLV_END; \
+         nslookup example.com 2>&1 | tail -3; \
+         wget -T 20 -O /tmp/page http://example.com/ 2>&1; echo wget_exit=$?; \
+         grep -o 'Example Domain' /tmp/page | head -1; \
+         echo forwarded-hello | nc -l -p 8080; echo nc_exit=$?; sleep 120",
+    );
+    // A sandbox's own writable root, as in production: krun-init writes the
+    // DHCP nameserver (gvproxy's gateway) to /etc/resolv.conf, which the
+    // shared read-only fixture root cannot take.
+    let root = f.dir.path().join("root.ext4");
+    std::fs::copy(env_path("NANOSB_ROOT_IMAGE"), &root).unwrap();
+    s.root_disk.path = root;
+    s.root_disk.read_only = false;
+    s.net = Some(NetLink {
+        socket: gv.vm_link().to_path_buf(),
+        mac: nanosb_win_vmm::spec::DEFAULT_MAC,
+    });
+    let mut vm = f.spawn(s);
+    let out = collect(vm.take_stdout().unwrap());
+
+    let host = gv
+        .expose(0, 8080, nanosb_win_net::Protocol::Tcp)
+        .expect("expose");
+    assert!(host.ip().is_loopback(), "{host}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let got = loop {
+        if let Ok(mut c) = TcpStream::connect_timeout(&host, Duration::from_secs(2)) {
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = String::new();
+            let _ = c.read_to_string(&mut buf);
+            if buf.contains("forwarded-hello") {
+                break buf;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no data through {host}; log:\n{}",
+            f.log()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert_eq!(got.trim(), "forwarded-hello");
+
+    // Remove the forward while the VM (and so gvproxy) is still running.
+    gv.unexpose(host, nanosb_win_net::Protocol::Tcp)
+        .expect("unexpose");
+    assert!(
+        gv.forwards()
+            .unwrap()
+            .iter()
+            .all(|fw| fw.local != host.to_string()),
+        "forward still listed after unexpose"
+    );
+    assert!(
+        TcpStream::connect_timeout(&host, Duration::from_secs(2)).is_err(),
+        "{host} still accepts connections after unexpose"
+    );
+
+    assert_eq!(
+        vm.stop(true, Duration::from_secs(10)).unwrap(),
+        143,
+        "log:\n{}",
+        f.log()
+    );
+    let out = out.join().unwrap();
+    assert!(
+        out.contains("wget_exit=0") && out.contains("Example Domain"),
+        "guest did not reach the internet: {out:?}\nlog:\n{}",
+        f.log()
+    );
+    assert!(out.contains("nc_exit=0"), "{out:?}");
+}
