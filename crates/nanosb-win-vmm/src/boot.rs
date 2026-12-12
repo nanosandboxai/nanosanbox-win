@@ -66,6 +66,9 @@ pub fn boot_subprocess_main() -> ! {
             std::process::exit(EXIT_BOOT_FAILED);
         }
     };
+    // The spec carries the guest env, which holds the sandbox's secrets
+    // (registry credentials among them): it never stays at rest once read.
+    let _ = std::fs::remove_file(&spec_path);
     let _ = std::fs::create_dir_all(&spec.run_dir);
     let log_path = spec.run_dir.join(LOG_FILE);
     if let Ok(f) = std::fs::OpenOptions::new()
