@@ -169,10 +169,7 @@ fn env_workdir_and_data_disk() {
     s.env
         .insert("GREETING".into(), "hello from the host".into());
     s.workdir = Some("/tmp".into());
-    s.disks.push(nanosb_win_vmm::Disk {
-        path: data.clone(),
-        read_only: false,
-    });
+    s.disks.push(nanosb_win_vmm::Disk::raw(data.clone(), false));
     let mut vm = f.spawn(s);
     let out = collect(vm.take_stdout().unwrap());
     assert_eq!(vm.wait().unwrap(), 0, "log:\n{}", f.log());

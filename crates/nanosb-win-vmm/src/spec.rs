@@ -30,14 +30,53 @@ pub const MAX_UNIX_PATH: usize = 107;
 /// Default MAC of the guest NIC: gvproxy's static lease gives it 192.168.127.2.
 pub const DEFAULT_MAC: [u8; 6] = [0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee];
 
-/// A raw disk image attached through virtio-blk.
+/// Image format of a [`Disk`] (what libkrun's virtio-blk can open).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskFormat {
+    #[default]
+    Raw,
+    Qcow2,
+    Vmdk,
+}
+
+impl std::str::FromStr for DiskFormat {
+    type Err = VmError;
+
+    fn from_str(s: &str) -> Result<Self, VmError> {
+        match s.to_ascii_lowercase().as_str() {
+            "raw" | "img" => Ok(Self::Raw),
+            "qcow2" => Ok(Self::Qcow2),
+            "vmdk" => Ok(Self::Vmdk),
+            other => Err(VmError::InvalidSpec(format!(
+                "unknown disk format {other:?}"
+            ))),
+        }
+    }
+}
+
+/// A disk image attached through virtio-blk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disk {
-    /// Raw (sparse) image file, e.g. an ext4 image from `nanosb-ext4`.
+    /// Image file, e.g. a raw (sparse) ext4 image from `nanosb-ext4`.
     pub path: PathBuf,
     /// Attach read-only. A read-only ext4 root is mounted `ro,noload`.
     #[serde(default)]
     pub read_only: bool,
+    /// Image format (default raw).
+    #[serde(default)]
+    pub format: DiskFormat,
+}
+
+impl Disk {
+    /// A raw image, read-write or read-only.
+    pub fn raw(path: impl Into<PathBuf>, read_only: bool) -> Self {
+        Self {
+            path: path.into(),
+            read_only,
+            format: DiskFormat::Raw,
+        }
+    }
 }
 
 /// A host directory shared with the guest through virtio-fs.
@@ -153,10 +192,7 @@ impl VmSpec {
         Self {
             cpus: 2,
             memory_mib: 1024,
-            root_disk: Disk {
-                path: root_disk.into(),
-                read_only: false,
-            },
+            root_disk: Disk::raw(root_disk, false),
             disks: Vec::new(),
             shares: Vec::new(),
             console: ConsoleMode::Pipes,
@@ -393,10 +429,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         deps(d.path());
         let mut s = spec(d.path());
-        s.disks.push(Disk {
-            path: d.path().join("nope.ext4"),
-            read_only: false,
-        });
+        s.disks.push(Disk::raw(d.path().join("nope.ext4"), false));
         assert!(matches!(
             s.validate(&LIMITS, d.path()),
             Err(VmError::NotFound {

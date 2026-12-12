@@ -30,7 +30,7 @@ pub mod spec;
 
 pub use error::{VmError, EXIT_BOOT_FAILED, EXIT_GRACEFUL, EXIT_KILLED};
 pub use limits::{Limits, BACKEND_MAX_CPUS, MIN_MEMORY_MIB};
-pub use spec::{ConsoleMode, Disk, LogLevel, NetLink, Share, VmSpec, VsockBridge};
+pub use spec::{ConsoleMode, Disk, DiskFormat, LogLevel, NetLink, Share, VmSpec, VsockBridge};
 
 #[cfg(windows)]
 mod boot;

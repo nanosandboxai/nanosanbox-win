@@ -27,7 +27,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 use crate::error::{VmError, EXIT_BOOT_FAILED};
 use crate::limits::Limits;
-use crate::spec::{ConsoleMode, LogLevel, VmSpec, KRUN_DLL, KRUN_INIT, ROOT_TAG};
+use crate::spec::{ConsoleMode, DiskFormat, LogLevel, VmSpec, KRUN_DLL, KRUN_INIT, ROOT_TAG};
 use crate::{bridge, control, log, pipe, share};
 
 /// Feature bits of the virtio-net link to gvproxy (as the spike, WIN-8 #5):
@@ -310,7 +310,12 @@ fn boot(spec: &VmSpec) -> Result<Infallible, VmError> {
         .enumerate()
     {
         let id = format!("vd{}", (b'a' + i as u8) as char);
-        let mut blk = krun::BlockDevice::new(&id, utf8(&d.path)?, krun::DiskFormat::Raw)
+        let format = match d.format {
+            DiskFormat::Raw => krun::DiskFormat::Raw,
+            DiskFormat::Qcow2 => krun::DiskFormat::Qcow2,
+            DiskFormat::Vmdk => krun::DiskFormat::Vmdk,
+        };
+        let mut blk = krun::BlockDevice::new(&id, utf8(&d.path)?, format)
             .map_err(|e| VmError::Vmm(format!("disk {}: {e}", d.path.display())))?;
         blk.set_read_only(d.read_only);
         devices.add(blk);
