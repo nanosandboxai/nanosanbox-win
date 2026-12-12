@@ -5,7 +5,11 @@
 .DESCRIPTION
   Clones upstream libkrun at the pinned commit, applies the patches carried in
   deps/libkrun-patches (in name order), and builds krun.dll + krun.dll.lib with
-  the C API (features blk,net,ffi) for x86_64-pc-windows-msvc.
+  the C API (features blk,net,ffi) for x86_64-pc-windows-msvc, plus the patched
+  guest init `krun-init` (x86_64 musl ELF, feature timesync). nanosb-win-vmm
+  boots guests with this init instead of the one embedded by krun-init-blob:
+  patches 0004 (exit code with a block root) and 0005 (console reopened on
+  the final /dev, so ttyname() works) live in it.
 
   The output is bit-for-bit reproducible: the MSVC linker runs with /Brepro
   (no timestamps) and source paths are remapped, so two builds in different
@@ -44,6 +48,7 @@ $WorkDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPa
 
 # ---- Pinned inputs ---------------------------------------------------------
 $Features = 'blk,net,ffi'
+$InitFeatures = 'timesync'
 $Patches = @(if (-not $NoPatches) { Get-ChildItem -Path (Join-Path $PSScriptRoot 'libkrun-patches') -Filter '*.patch' | Sort-Object Name })
 
 function Run([string]$exe, [string[]]$argv) {
@@ -92,6 +97,29 @@ Push-Location $src
 try {
   $sw = [Diagnostics.Stopwatch]::StartNew()
   Run 'cargo' @("+$Toolchain", 'build', '--locked', '--release', '-p', 'libkrun', '--target', 'x86_64-pc-windows-msvc', '--features', $Features)
+  # Guest init (patched by 0004 and 0005). Same flags as krun-init-blob's build.rs,
+  # plus remapped paths so the ELF is reproducible. init-binary is a workspace
+  # of its own and its path dependency ../common lies outside it, so cargo
+  # would hash common's absolute path into the symbol names: the build would
+  # depend on $WorkDir. Staging both crates under a generated workspace root
+  # makes cargo hash the relative path instead. The lock file is unchanged.
+  $initWs = Join-Path $WorkDir 'init-ws'
+  if (Test-Path $initWs) { Remove-Item -Recurse -Force $initWs }
+  New-Item -ItemType Directory -Force -Path $initWs | Out-Null
+  Copy-Item -Recurse (Join-Path $src 'init\common') $initWs
+  Copy-Item -Recurse (Join-Path $src 'init\init-binary') $initWs
+  Copy-Item (Join-Path $src 'init\init-binary\Cargo.lock') $initWs
+  [IO.File]::WriteAllText((Join-Path $initWs 'Cargo.toml'), "[workspace]`nmembers = [`"init-binary`"]`nresolver = `"3`"`n")
+  $muslFlags = $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS
+  $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = @(
+    $muslFlags,
+    '-C link-arg=-Wl,-strip-debug',
+    '-C link-arg=-Wl,--build-id=none',
+    "--remap-path-prefix=$initWs=/libkrun/init",
+    "--remap-path-prefix=$cargoHome=/cargo"
+  ) -join ' '
+  Run 'cargo' @("+$Toolchain", 'build', '--locked', '--release', '--manifest-path', (Join-Path $initWs 'Cargo.toml'), '-p', 'krun-init', '--target', 'x86_64-unknown-linux-musl', '--features', $InitFeatures)
+  $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = $muslFlags
   $sw.Stop()
 } finally { Pop-Location }
 
@@ -101,13 +129,14 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Copy-Item (Join-Path $rel 'krun.dll') $OutDir -Force
 Copy-Item (Join-Path $rel 'krun.dll.lib') $OutDir -Force
 Copy-Item (Join-Path $src 'include\libkrun.h') $OutDir -Force
+Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'x86_64-unknown-linux-musl\release\krun-init') (Join-Path $OutDir 'krun-init') -Force
 Copy-Item (Join-Path $src 'LICENSE') (Join-Path $OutDir 'LICENSE-libkrun.txt') -Force
 # Fail hard if an output is missing (errors above are non-terminating).
-foreach ($f in 'krun.dll', 'krun.dll.lib', 'libkrun.h', 'LICENSE-libkrun.txt') {
+foreach ($f in 'krun.dll', 'krun.dll.lib', 'libkrun.h', 'krun-init', 'LICENSE-libkrun.txt') {
   if (-not (Test-Path -PathType Leaf (Join-Path $OutDir $f))) { throw "missing output: $OutDir\$f" }
 }
 
-$files = 'krun.dll', 'krun.dll.lib', 'libkrun.h'
+$files = 'krun.dll', 'krun.dll.lib', 'libkrun.h', 'krun-init'
 $sums = foreach ($f in $files) {
   '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 (Join-Path $OutDir $f)).Hash.ToLower(), $f
 }
@@ -117,7 +146,8 @@ $info = @(
   "libkrun: $Repo @ $Commit",
   "features: $Features",
   "toolchain: $rustc",
-  "target: x86_64-pc-windows-msvc"
+  "target: x86_64-pc-windows-msvc",
+  "init: init/init-binary, features $InitFeatures, target x86_64-unknown-linux-musl"
 ) + ($Patches | ForEach-Object { "patch: {0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name }) + @(
   "build_seconds: $([int]$sw.Elapsed.TotalSeconds)"
 )

@@ -23,6 +23,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust (rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
+      # krun-init-blob (nanosb-win-vmm) cross-builds the guest init for
+      # x86_64-unknown-linux-musl with clang + ld.lld (LLVM is preinstalled).
+      - name: LLVM on PATH
+        shell: pwsh
+        run: |
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "C:\Program Files\LLVM\bin\clang.exe" --version
+          & "C:\Program Files\LLVM\bin\ld.lld.exe" --version
       - uses: actions/cache@v4
         with:
           path: |

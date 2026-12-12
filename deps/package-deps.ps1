@@ -7,7 +7,7 @@
   -In holds the three build outputs as directories `windows\libkrun`,
   `windows\gvproxy` and `libkrunfw` (the layout of the release workflow's
   downloaded artifacts). Writes to -OutDir:
-    deps-windows-amd64.zip         bin\ krun.dll libkrunfw.dll gvproxy.exe
+    deps-windows-amd64.zip         bin\ krun.dll libkrunfw.dll gvproxy.exe krun-init
                                    lib\ krun.dll.lib   include\ libkrun.h
                                    licenses\   BUILDINFO.txt   SHA256SUMS
     deps-windows-amd64.zip.sha256
@@ -31,6 +31,7 @@ $files = [ordered]@{
   'bin\krun.dll'                               = "$lk\krun.dll"
   'bin\libkrunfw.dll'                          = "$kf\libkrunfw.dll"
   'bin\gvproxy.exe'                            = "$gv\gvproxy.exe"
+  'bin\krun-init'                              = "$lk\krun-init"
   'lib\krun.dll.lib'                           = "$lk\krun.dll.lib"
   'include\libkrun.h'                          = "$lk\libkrun.h"
   'licenses\LICENSE-libkrun.txt'               = "$lk\LICENSE-libkrun.txt"
