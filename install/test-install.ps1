@@ -1,0 +1,79 @@
+<#
+.SYNOPSIS
+  End-to-end test of install.ps1 / uninstall.ps1 as the current user.
+
+.DESCRIPTION
+  Builds a release-layout directory from -Bin (the files to ship, e.g. the
+  unpacked deps zip's bin\ plus nanosb-win-setup.exe), installs it into a
+  temporary NANOSB_HOME, checks files, SHA256SUMS verification, the install
+  record, the user PATH and the prerequisite report; then uninstalls and
+  checks that the files, the record and the PATH entry are gone and the
+  user PATH is exactly what it was. Prints INSTALL_TEST_OK on success.
+#>
+param([Parameter(Mandatory)] [string]$Bin)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+function Assert($cond, $msg) { if (-not $cond) { throw "ASSERT: $msg" } }
+
+$here = $PSScriptRoot
+$work = Join-Path ([IO.Path]::GetTempPath()) "nanosb-install-test-$([guid]::NewGuid())"
+$rel = Join-Path $work 'release'
+New-Item -ItemType Directory -Force -Path (Join-Path $rel 'bin') | Out-Null
+Copy-Item (Join-Path $Bin '*') (Join-Path $rel 'bin')
+$sums = Get-ChildItem -File (Join-Path $rel 'bin') | ForEach-Object {
+  '{0}  bin/{1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name
+}
+Set-Content -Path (Join-Path $rel 'SHA256SUMS') -Value $sums -Encoding ascii
+$zip = Join-Path $work 'release.zip'
+Compress-Archive -Path (Join-Path $rel '*') -DestinationPath $zip
+
+$pathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
+$env:NANOSB_HOME = Join-Path $work 'home'
+try {
+  # 1. A tampered release is refused before anything is installed.
+  $bad = Join-Path $work 'bad'
+  Copy-Item -Recurse $rel $bad
+  Add-Content -Path (Join-Path $bad 'bin\gvproxy.exe') -Value 'x'
+  $refused = $false
+  try { & (Join-Path $here 'install.ps1') -Source $bad -EnableHypervisorPlatform No } catch { $refused = $_.Exception.Message -like '*SHA-256 mismatch*' }
+  Assert $refused 'tampered release was not refused'
+  Assert (-not (Test-Path $env:NANOSB_HOME)) 'tampered install left files behind'
+
+  # 2. Install from the zip.
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'install.ps1') -Source $zip -EnableHypervisorPlatform No
+  Write-Host "install exit: $LASTEXITCODE"
+  Assert ($LASTEXITCODE -eq 0) "install reported failed checks (exit $LASTEXITCODE)"
+  $binDir = Join-Path $env:NANOSB_HOME 'bin'
+  foreach ($f in Get-ChildItem -File (Join-Path $rel 'bin')) {
+    Assert (Test-Path (Join-Path $binDir $f.Name)) "missing installed $($f.Name)"
+  }
+  $rec = Get-Content (Join-Path $env:NANOSB_HOME 'install.json') -Raw | ConvertFrom-Json
+  Assert ($rec.added_path) 'record says PATH not added'
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  Assert (($userPath -split ';') -contains $binDir) 'bin not on the user PATH'
+
+  # 3. Reinstall is idempotent (no duplicate PATH entry).
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'install.ps1') -Source $zip -EnableHypervisorPlatform No | Out-Null
+  $count = @(([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') | Where-Object { $_ -eq $binDir }).Count
+  Assert ($count -eq 1) "PATH entry count $count after reinstall"
+
+  # 4. User data survives a plain uninstall; -RemoveData removes the home.
+  New-Item -ItemType Directory -Force (Join-Path $env:NANOSB_HOME 'sandboxes\keep') | Out-Null
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1')
+  Assert ($LASTEXITCODE -eq 0) 'uninstall failed'
+  Assert (-not (Test-Path $binDir)) 'bin left behind'
+  Assert (-not (Test-Path (Join-Path $env:NANOSB_HOME 'install.json'))) 'record left behind'
+  Assert (Test-Path (Join-Path $env:NANOSB_HOME 'sandboxes\keep')) 'user data removed without -RemoveData'
+  $pathAfter = [Environment]::GetEnvironmentVariable('Path', 'User')
+  Assert ($pathAfter -eq $pathBefore) "user PATH not restored: '$pathAfter' vs '$pathBefore'"
+
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'install.ps1') -Source $zip -EnableHypervisorPlatform No | Out-Null
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1') -RemoveData
+  Assert (-not (Test-Path $env:NANOSB_HOME)) 'home left behind with -RemoveData'
+  Assert ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $pathBefore) 'user PATH not restored after -RemoveData'
+  Write-Host 'INSTALL_TEST_OK'
+} finally {
+  [Environment]::SetEnvironmentVariable('Path', $pathBefore, 'User')
+  Remove-Item Env:\NANOSB_HOME -ErrorAction SilentlyContinue
+  Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+}
