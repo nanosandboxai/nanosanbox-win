@@ -8,7 +8,9 @@
 //!
 //! Failures before the guest runs: the reason goes to
 //! `<run_dir>\boot-error.txt` and the process exits with
-//! [`EXIT_BOOT_FAILED`].
+//! [`EXIT_BOOT_FAILED`]. The control channel is served only once
+//! everything is prepared, right before the guest runs: the owner's
+//! `VmCommand::spawn` waits for it (or for that exit) before it returns.
 
 use std::convert::Infallible;
 use std::ffi::OsString;

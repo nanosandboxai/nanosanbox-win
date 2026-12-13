@@ -9,7 +9,9 @@
 //! in a kill-on-close Job Object. `nanosb-vm.exe` (this crate's binary,
 //! [`boot_subprocess_main`]) loads the patched `krun.dll` from the deps
 //! directory, builds the VM and runs it; its exit code is the guest
-//! workload's exit code and its stdio is the guest console.
+//! workload's exit code and its stdio is the guest console. `spawn` returns
+//! once the VM is ready to run, so a failure preparing it (a share, a disk,
+//! libkrun) is `spawn`'s error, not a later exit.
 //!
 //! ```no_run
 //! # #[cfg(windows)] fn main() -> Result<(), nanosb_win_vmm::VmError> {
@@ -50,6 +52,6 @@ mod share;
 #[cfg(windows)]
 pub use boot::{boot_subprocess_main, BOOT_ERROR_FILE, LOG_FILE, SPEC_FILE};
 #[cfg(windows)]
-pub use handle::{VmCommand, VmHandle, BOOT_EXE};
+pub use handle::{VmCommand, VmHandle, BOOT_EXE, DEFAULT_READY_TIMEOUT};
 #[cfg(windows)]
 pub use pipe::endpoint_name;

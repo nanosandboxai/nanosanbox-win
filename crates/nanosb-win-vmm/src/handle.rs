@@ -23,6 +23,10 @@ use crate::{boot, control};
 /// unless [`VmCommand::boot_exe`] says otherwise.
 pub const BOOT_EXE: &str = "nanosb-vm.exe";
 
+/// Default bound on how long [`VmCommand::spawn`] waits for the boot
+/// process to finish preparing the VM (shares, disks, devices).
+pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(300);
+
 #[link(name = "ntdll")]
 extern "system" {
     fn NtSuspendProcess(process: *mut core::ffi::c_void) -> i32;
@@ -36,6 +40,7 @@ pub struct VmCommand {
     stdin: Option<Stdio>,
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
+    ready_timeout: Duration,
 }
 
 impl VmCommand {
@@ -46,7 +51,16 @@ impl VmCommand {
             stdin: None,
             stdout: None,
             stderr: None,
+            ready_timeout: DEFAULT_READY_TIMEOUT,
         }
+    }
+
+    /// How long [`spawn`](Self::spawn) waits for the boot process to get
+    /// the VM ready to run (default [`DEFAULT_READY_TIMEOUT`]). Past it the
+    /// boot process is killed and `spawn` fails.
+    pub fn ready_timeout(mut self, t: Duration) -> Self {
+        self.ready_timeout = t;
+        self
     }
 
     /// Path of `nanosb-vm.exe` (default: next to the current executable,
@@ -105,9 +119,17 @@ impl VmCommand {
             })
     }
 
-    /// Validates the spec and starts the boot subprocess in a kill-on-close
-    /// Job Object: when the last handle of the [`VmHandle`] goes (or the
-    /// owner process dies), the VM dies with it.
+    /// Validates the spec, starts the boot subprocess in a kill-on-close
+    /// Job Object (when the last handle of the [`VmHandle`] goes, or the
+    /// owner process dies, the VM dies with it) and waits until the VM is
+    /// ready to run.
+    ///
+    /// Ready means the boot process has prepared everything (shares, disks,
+    /// devices, control channel) and is about to run the guest. A failure
+    /// on the way is returned here as [`VmError::Boot`] with the reason,
+    /// never as a handle of a VM that exits later. A guest that already
+    /// ran and exited gives a handle whose [`VmHandle::wait`] returns its
+    /// exit code.
     pub fn spawn(self) -> Result<VmHandle, VmError> {
         let exe = self.find_boot_exe()?;
         let spec = &self.spec;
@@ -143,6 +165,7 @@ impl VmCommand {
             let _ = handle.child.wait();
             return Err(e.into());
         }
+        handle.wait_ready(self.ready_timeout)?;
         Ok(handle)
     }
 }
@@ -187,6 +210,30 @@ impl VmHandle {
 
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
         self.child.stderr.take()
+    }
+
+    /// Waits until the boot process answers on its control channel (it
+    /// serves it right before running the guest) or exits. An exit with a
+    /// boot error is that error; past `timeout` the VM is killed.
+    fn wait_ready(&mut self, timeout: Duration) -> Result<(), VmError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.try_wait()?.is_some() {
+                return Ok(());
+            }
+            if control::request(&self.run_dir, self.pid(), "ping").is_ok_and(|a| a == "pong") {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let _ = self.kill();
+                return Err(VmError::Boot(format!(
+                    "the VM was not ready within {} s (log: {})",
+                    timeout.as_secs(),
+                    self.log_path().display()
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn running(&mut self) -> Result<(), VmError> {

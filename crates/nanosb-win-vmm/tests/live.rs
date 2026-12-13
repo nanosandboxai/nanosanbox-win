@@ -245,11 +245,11 @@ fn a_broken_krun_dll_is_a_boot_error() {
     }
     let mut s = VmSpec::new(&root, vec!["/bin/true".into()], d.path().join("run"));
     s.deps_dir = Some(d.path().to_path_buf());
-    let mut vm = VmCommand::new(s)
+    let e = VmCommand::new(s)
         .boot_exe(env!("CARGO_BIN_EXE_nanosb-vm"))
         .spawn()
-        .unwrap();
-    let e = vm.wait().unwrap_err();
+        .err()
+        .expect("spawn must fail");
     assert!(
         matches!(e, VmError::Boot(ref m) if m.contains("krun.dll")),
         "{e:?}"
@@ -849,4 +849,45 @@ fn read_only_share_of_a_directory_the_user_cannot_modify() {
     let log = f.log();
     assert!(!log.contains("delete-child"), "log:\n{log}");
     assert!(log.contains("share sysro: read-only"), "log:\n{log}");
+}
+
+/// A failure preparing the VM (here a writable share of a directory the
+/// user cannot modify) is `spawn`'s error, at once and with the reason; no
+/// VM is left running to exit later.
+#[test]
+#[cfg_attr(not(nanosb_live), ignore = "boots a VM: build with NANOSB_LIVE_VM=1")]
+fn share_preparation_failure_fails_spawn_promptly() {
+    let f = fixture();
+    let mut s = f.spec("echo SHOULD-NOT-RUN; sleep 600");
+    s.shares = vec![Share::new("sysrw", system_read_only_dir())];
+    let t = Instant::now();
+    let r = VmCommand::new(s)
+        .boot_exe(env!("CARGO_BIN_EXE_nanosb-vm"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let took = t.elapsed();
+    println!("spawn failed after {} ms", took.as_millis());
+    let e = r.err().expect("spawn must fail");
+    println!("{e}");
+    assert!(
+        matches!(e, VmError::Boot(ref m) if m.contains("prepare share sysrw")),
+        "{e:?}\nlog:\n{}",
+        f.log()
+    );
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+}
+
+/// `spawn` returns a VM that is ready: its control channel answers at once.
+#[test]
+#[cfg_attr(not(nanosb_live), ignore = "boots a VM: build with NANOSB_LIVE_VM=1")]
+fn spawn_returns_a_ready_vm() {
+    let f = fixture();
+    let mut vm = f.spawn(f.spec("sleep 600"));
+    let t = Instant::now();
+    vm.ping().unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(f.log().contains("running"), "log:\n{}", f.log());
+    assert_eq!(vm.kill().unwrap(), EXIT_KILLED);
 }
