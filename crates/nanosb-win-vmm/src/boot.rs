@@ -90,7 +90,12 @@ pub fn boot_subprocess_main() -> ! {
     });
     let Err(e) = result;
     log::line(&format!("boot failed: {e}"));
-    let _ = std::fs::write(spec.run_dir.join(BOOT_ERROR_FILE), e.to_string());
+    // The owner wraps the reason in VmError::Boot again: store it bare.
+    let reason = match &e {
+        VmError::Boot(m) => m.clone(),
+        other => other.to_string(),
+    };
+    let _ = std::fs::write(spec.run_dir.join(BOOT_ERROR_FILE), reason);
     std::process::exit(EXIT_BOOT_FAILED)
 }
 

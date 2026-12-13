@@ -876,6 +876,7 @@ fn share_preparation_failure_fails_spawn_promptly() {
         "{e:?}\nlog:\n{}",
         f.log()
     );
+    assert!(!e.to_string().contains("failed: VM boot failed"), "{e}");
     assert!(took < Duration::from_secs(15), "took {took:?}");
 }
 
