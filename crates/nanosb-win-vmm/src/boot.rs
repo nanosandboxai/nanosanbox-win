@@ -228,19 +228,28 @@ fn boot(spec: &VmSpec) -> Result<Infallible, VmError> {
         .map_err(vmm("init_log"))?;
     }
 
-    // Shares: POSIX names on NTFS need per-directory case sensitivity (WIN-71).
+    // Shares: POSIX names on NTFS need per-directory case sensitivity
+    // (WIN-71) where the guest can create them. A read-only share only has
+    // to be readable; it is never changed (see share.rs).
     for s in &spec.shares {
-        let (seen, changed) = share::make_tree_case_sensitive(&s.host_path).map_err(|e| {
+        let prep_error = |e: std::io::Error| {
             VmError::Boot(format!(
                 "prepare share {} ({}): {e}",
                 s.tag,
                 s.host_path.display()
             ))
-        })?;
-        log::line(&format!(
-            "share {}: {seen} directories, {changed} made case-sensitive",
-            s.tag
-        ));
+        };
+        if s.read_only {
+            share::check_readable(&s.host_path).map_err(prep_error)?;
+            log::line(&format!("share {}: read-only, left as it is", s.tag));
+        } else {
+            let (seen, changed) =
+                share::make_tree_case_sensitive(&s.host_path).map_err(prep_error)?;
+            log::line(&format!(
+                "share {}: {seen} directories, {changed} made case-sensitive",
+                s.tag
+            ));
+        }
     }
 
     // Init: NullFs root carrying init, which remounts /dev/vda as "/".
@@ -324,7 +333,13 @@ fn boot(spec: &VmSpec) -> Result<Infallible, VmError> {
         devices.add(blk);
     }
     for s in &spec.shares {
-        devices.add(krun::FsDevice::new(&s.tag, utf8(&s.host_path)?).map_err(vmm("share"))?);
+        let path = utf8(&s.host_path)?;
+        let fs = if s.read_only {
+            krun::FsDevice::new_read_only(&s.tag, path)
+        } else {
+            krun::FsDevice::new(&s.tag, path)
+        };
+        devices.add(fs.map_err(vmm("share"))?);
     }
     // The vsock device is always present: it also carries host time to
     // krun-init (timesync, patch 0003), which keeps the guest clock right

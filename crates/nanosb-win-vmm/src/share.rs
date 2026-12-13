@@ -15,6 +15,14 @@
 //! ACCESS_DENIED we grant the current user FILE_DELETE_CHILD on the share root
 //! (inherited by subdirectories) and retry. The user could already delete
 //! every child one by one (Modify includes DELETE), so this widens nothing.
+//!
+//! A read-only share is left as it is: the guest cannot create names in it,
+//! so it never needs the flag, and the host directory may be one the user
+//! can only read (owned by SYSTEM or Administrators), where neither the flag
+//! nor the DACL can change. libkrun opens the root with FILE_READ_ATTRIBUTES
+//! and serves entries read-only, so read access is all it needs;
+//! [`check_readable`] makes a share the user cannot list fail at boot with
+//! the reason.
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -178,6 +186,13 @@ pub fn make_tree_case_sensitive(root: &Path) -> io::Result<(usize, usize)> {
         }
         r => r,
     }
+}
+
+/// Fails unless the user can list `root` (and read its first entry): all
+/// a read-only share needs. Changes nothing.
+pub fn check_readable(root: &Path) -> io::Result<()> {
+    std::fs::read_dir(root)?.next().transpose()?;
+    Ok(())
 }
 
 fn walk(root: &Path) -> io::Result<(usize, usize)> {

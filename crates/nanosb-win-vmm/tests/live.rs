@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nanosb_win_vmm::{
-    ConsoleMode, NetLink, VmCommand, VmError, VmHandle, VmSpec, VsockBridge, EXIT_GRACEFUL,
+    ConsoleMode, NetLink, Share, VmCommand, VmError, VmHandle, VmSpec, VsockBridge, EXIT_GRACEFUL,
     EXIT_KILLED,
 };
 
@@ -747,4 +747,106 @@ fn guest_internet_and_port_forward() {
         f.log()
     );
     assert!(out.contains("nc_exit=0"), "{out:?}");
+}
+
+// ---- virtio-fs shares ----------------------------------------------------------
+
+/// A directory every user can read and none can modify without admin:
+/// `%SystemRoot%\System32\drivers\etc` (owned by TrustedInstaller/SYSTEM;
+/// Users have read and execute).
+fn system_read_only_dir() -> PathBuf {
+    env_path("SystemRoot")
+        .join("System32")
+        .join("drivers")
+        .join("etc")
+}
+
+/// Whether NTFS treats names in `dir` case-sensitively.
+fn is_case_sensitive(dir: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileCaseSensitiveInfo, GetFileInformationByHandleEx, FILE_CASE_SENSITIVE_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS,
+    };
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .unwrap();
+    let mut info = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            f.as_raw_handle(),
+            FileCaseSensitiveInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    info.Flags & 1 != 0
+}
+
+/// A read-only share needs only read access: a directory the user can read
+/// but not modify boots and is readable in the guest; changes are refused
+/// (EROFS), and a user-owned read-only share is left as it is (not made
+/// case-sensitive).
+#[test]
+#[cfg_attr(not(nanosb_live), ignore = "boots a VM: build with NANOSB_LIVE_VM=1")]
+fn read_only_share_of_a_directory_the_user_cannot_modify() {
+    let f = fixture();
+    let sys = system_read_only_dir();
+    // The premise: this user cannot change the directory.
+    let probe = sys.join(format!("nanosb-probe-{}", std::process::id()));
+    let e = std::fs::write(&probe, b"x").expect_err("the test user must not be able to write");
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+    let hosts_len = std::fs::metadata(sys.join("hosts")).unwrap().len();
+
+    let own = f.dir.path().join("own ro Vaća");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("Hello.txt"), b"from the host\n").unwrap();
+    assert!(
+        !is_case_sensitive(&own),
+        "premise: a new dir is not case-sensitive"
+    );
+
+    let mut s = f.spec(
+        "mount -t tmpfs tmp /mnt && mkdir /mnt/sys /mnt/own || exit 8; \
+         mount -t virtiofs sysro /mnt/sys && mount -t virtiofs ownro /mnt/own || exit 9; \
+         ls /mnt/sys | grep -x hosts; echo HOSTS_BYTES=$(wc -c < /mnt/sys/hosts | tr -d ' '); \
+         cat /mnt/own/Hello.txt; \
+         touch /mnt/own/new 2>&1; echo TOUCH=$?; \
+         echo changed > /mnt/own/Hello.txt 2>&1; echo WRITE=$?",
+    );
+    s.shares = vec![
+        Share::read_only("sysro", &sys),
+        Share::read_only("ownro", &own),
+    ];
+    let t = Instant::now();
+    let mut vm = f.spawn(s);
+    println!("spawn returned after {} ms", t.elapsed().as_millis());
+    let out = collect(vm.take_stdout().unwrap());
+    let code = vm.wait().unwrap();
+    let out = out.join().unwrap();
+    println!("guest: {out:?}");
+    assert_eq!(code, 0, "out {out:?}\nlog:\n{}", f.log());
+    assert!(out.lines().any(|l| l.trim() == "hosts"), "{out:?}");
+    assert!(
+        out.contains(&format!("HOSTS_BYTES={hosts_len}")),
+        "{out:?} (host: {hosts_len} bytes)"
+    );
+    assert!(out.contains("from the host"), "{out:?}");
+    assert!(out.contains("Read-only file system"), "{out:?}");
+    assert!(
+        !out.contains("TOUCH=0") && !out.contains("WRITE=0"),
+        "{out:?}"
+    );
+    assert_eq!(
+        std::fs::read(own.join("Hello.txt")).unwrap(),
+        b"from the host\n"
+    );
+    assert!(!own.join("new").exists());
+    assert!(!is_case_sensitive(&own), "a read-only share was changed");
+    let log = f.log();
+    assert!(!log.contains("delete-child"), "log:\n{log}");
+    assert!(log.contains("share sysro: read-only"), "log:\n{log}");
 }

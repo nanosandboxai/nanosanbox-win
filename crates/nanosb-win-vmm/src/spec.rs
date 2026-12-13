@@ -84,9 +84,34 @@ impl Disk {
 pub struct Share {
     /// Mount tag (`mount -t virtiofs <tag> <dir>` in the guest).
     pub tag: String,
-    /// Host directory. Made case-sensitive per directory before boot.
-    /// The guest mounts it itself (krun-init only mounts the root).
+    /// Host directory. The guest mounts it itself (krun-init only mounts
+    /// the root).
     pub host_path: PathBuf,
+    /// Serve the share read-only (libkrun answers every change with EROFS).
+    /// A read-only share needs only read access to the host directory and
+    /// is left as it is. A writable share is made case-sensitive per
+    /// directory before boot, which needs write access (WIN-71).
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl Share {
+    /// A writable share.
+    pub fn new(tag: impl Into<String>, host_path: impl Into<PathBuf>) -> Self {
+        Self {
+            tag: tag.into(),
+            host_path: host_path.into(),
+            read_only: false,
+        }
+    }
+
+    /// A read-only share.
+    pub fn read_only(tag: impl Into<String>, host_path: impl Into<PathBuf>) -> Self {
+        Self {
+            read_only: true,
+            ..Self::new(tag, host_path)
+        }
+    }
 }
 
 /// How the guest console reaches the boot subprocess's stdio handles.
@@ -505,5 +530,40 @@ mod tests {
         assert!(!s.root_disk.read_only);
         let t: ConsoleMode = serde_json::from_str(r#"{"mode":"tty","cols":80,"rows":24}"#).unwrap();
         assert_eq!(t, ConsoleMode::Tty { cols: 80, rows: 24 });
+    }
+
+    #[test]
+    fn shares_are_writable_unless_marked_read_only() {
+        let s: Share = serde_json::from_str(r#"{"tag":"m","host_path":"C:\\x"}"#).unwrap();
+        assert_eq!(s, Share::new("m", r"C:\x"));
+        assert!(!s.read_only);
+        let ro = Share::read_only("m", r"C:\x");
+        assert!(ro.read_only);
+        let back: Share = serde_json::from_str(&serde_json::to_string(&ro).unwrap()).unwrap();
+        assert_eq!(back, ro);
+    }
+
+    #[test]
+    fn read_only_shares_validate_like_writable_ones() {
+        let d = tempfile::tempdir().unwrap();
+        deps(d.path());
+        let mut s = spec(d.path());
+        s.shares = vec![Share::new("rw", d.path()), Share::read_only("ro", d.path())];
+        s.validate(&LIMITS, d.path()).unwrap();
+        s.shares
+            .push(Share::read_only("missing", d.path().join("nope")));
+        assert!(matches!(
+            s.validate(&LIMITS, d.path()),
+            Err(VmError::NotFound {
+                what: "share directory",
+                ..
+            })
+        ));
+        s.shares.pop();
+        s.shares.push(Share::read_only("rw", d.path()));
+        assert!(matches!(
+            s.validate(&LIMITS, d.path()),
+            Err(VmError::InvalidSpec(_))
+        ));
     }
 }
