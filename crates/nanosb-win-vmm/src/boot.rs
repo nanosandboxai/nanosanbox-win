@@ -284,6 +284,7 @@ fn boot(spec: &VmSpec) -> Result<Infallible, VmError> {
     let init: &'static krun_init::Config = leak(b.build());
 
     let mut payload = krun::Payload::load_krunfw().map_err(vmm("load libkrunfw.dll"))?;
+    log::line("libkrunfw loaded");
     let mut overlay = krun::FsOverlay::new();
     for d in ["dev", "proc", "sys", "newroot"] {
         overlay.add_dir(d, 0o040_755).map_err(vmm("overlay"))?;
@@ -389,6 +390,7 @@ fn boot(spec: &VmSpec) -> Result<Infallible, VmError> {
         .devices(devices)
         .build()
         .map_err(vmm("build"))?;
+    log::line("VMM built");
 
     control::serve(spec)?;
     log::line("running");
