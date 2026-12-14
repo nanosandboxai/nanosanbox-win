@@ -173,8 +173,7 @@ impl ApiClient {
         s.set_read_timeout(Some(API_TIMEOUT))?;
         s.set_write_timeout(Some(API_TIMEOUT))?;
         s.write_all(&request(method, path, body))?;
-        let mut raw = Vec::new();
-        s.take(MAX_RESPONSE).read_to_end(&mut raw)?;
+        let raw = read_response(&mut s)?;
         let (status, body) = parse_response(&raw)?;
         if status != 200 {
             return Err(Error::Api {
@@ -211,6 +210,51 @@ fn request(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
 }
 
 /// Status code and body of a raw HTTP/1.x response.
+/// Read one HTTP response: until its `Content-Length` body is complete, or
+/// until EOF when it has none. Reads in large chunks.
+///
+/// Waiting for EOF alone is not enough on Windows: an AF_UNIX socket whose
+/// peer wrote the reply and closed can, rarely, never report EOF to a reader
+/// that took the reply in several small reads (`read_to_end` probes with 32
+/// bytes first), and the call then hung until the read timeout (seen about
+/// once in 600 calls on the test VM).
+fn read_response(s: &mut impl Read) -> std::io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let k = s.read(&mut chunk)?;
+        if k == 0 {
+            return Ok(raw);
+        }
+        raw.extend_from_slice(&chunk[..k]);
+        if raw.len() as u64 > MAX_RESPONSE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("response larger than {MAX_RESPONSE} bytes"),
+            ));
+        }
+        if response_complete(&raw) {
+            return Ok(raw);
+        }
+    }
+}
+
+/// Whether `raw` holds a whole response with a `Content-Length` header.
+fn response_complete(raw: &[u8]) -> bool {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let len = head.lines().skip(1).find_map(|l| {
+        let (name, value) = l.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())
+            .flatten()
+    });
+    len.is_some_and(|n| raw.len() >= split + 4 + n)
+}
+
 fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
     let split = raw
         .windows(4)
@@ -232,6 +276,47 @@ fn parse_response(raw: &[u8]) -> Result<(u16, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Yields its bytes in small pieces and then blocks (an error here),
+    /// like a socket whose EOF never arrives.
+    struct NoEof {
+        data: Vec<u8>,
+        pos: usize,
+    }
+
+    impl Read for NoEof {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos == self.data.len() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            let n = buf.len().min(7).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_response_with_content_length_needs_no_eof() {
+        let reply =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ncontent-length: 2\r\n\r\n[]";
+        let mut r = NoEof {
+            data: reply.to_vec(),
+            pos: 0,
+        };
+        assert_eq!(read_response(&mut r).unwrap(), reply);
+        // Without a length the reply ends at EOF only.
+        let mut r = NoEof {
+            data: b"HTTP/1.1 500 Internal Server Error\r\n\r\nport busy\n".to_vec(),
+            pos: 0,
+        };
+        assert!(read_response(&mut r).is_err());
+        let mut eof: &[u8] = b"HTTP/1.1 500 x\r\n\r\nport busy\n";
+        assert_eq!(
+            read_response(&mut eof).unwrap(),
+            b"HTTP/1.1 500 x\r\n\r\nport busy\n"
+        );
+    }
 
     #[test]
     fn dns_zones_cover_the_name_and_below() {

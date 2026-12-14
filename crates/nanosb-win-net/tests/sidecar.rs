@@ -17,8 +17,14 @@ use std::os::unix::net::UnixListener;
 #[cfg(windows)]
 use uds_windows::UnixListener;
 
-/// Serve `n` HTTP requests on `path`, recording each and replying `reply`.
+/// Serve `n` HTTP requests on `path`, recording each and replying `reply`
+/// (status line, headers, blank line, body) with a `Content-Length`, as
+/// gvproxy's Go HTTP server does for its short replies.
 fn fake_api(path: &Path, n: usize, reply: &'static str) -> Arc<Mutex<Vec<String>>> {
+    let (head, body) = reply
+        .split_once("\r\n\r\n")
+        .expect("reply has a header end");
+    let reply = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
     let listener = UnixListener::bind(path).unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let s2 = seen.clone();
