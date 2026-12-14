@@ -9,7 +9,7 @@ Run on Windows 11 x64 as a normal user (no admin). Outputs go to `deps/out/`
 | Input | Value |
 |---|---|
 | Source | `https://github.com/containers/libkrun` (default) or the fork `https://github.com/nanosandboxai/libkrun`, commit `f6f5811a91bb44015a4c46b02e529f06e55dc166` (fetched by SHA) |
-| Patches | `libkrun-patches/0001…0005` (applied in order; their SHA-256 is written to `BUILDINFO.txt`) |
+| Patches | `libkrun-patches/0001…0006` (applied in order; their SHA-256 is written to `BUILDINFO.txt`) |
 | Features | `blk,net,ffi` (krun.dll); `timesync` (krun-init) |
 | Outputs | `krun.dll`, `krun.dll.lib`, `libkrun.h`; `krun-init`: the patched guest init (static x86_64 musl ELF, no extension), shipped as `bin\krun-init` next to `krun.dll`. `nanosb-win-vmm` boots every guest with it instead of the init embedded by `krun-init-blob`, because patches 0004 (guest exit code with a block-device root) and 0005 (console reopened on the final /dev, so `tty`/ttyname() work) live in it; a missing `krun-init` is a typed spec error, never a silent fallback. |
 | Toolchain | Rust 1.100.1 + `x86_64-unknown-linux-musl` target, LLVM 23.1.7 (`C:\llvm`), VS 2022 Build Tools |
