@@ -93,9 +93,11 @@ foreach ($f in 'gvproxy.exe', 'LICENSE-gvproxy.txt') {
 
 $sum = '{0}  gvproxy.exe' -f (Get-FileHash -Algorithm SHA256 (Join-Path $OutDir 'gvproxy.exe')).Hash.ToLower()
 Set-Content -Path (Join-Path $OutDir 'SHA256SUMS') -Value $sum -Encoding ascii
-Set-Content -Path (Join-Path $OutDir 'BUILDINFO.txt') -Encoding ascii -Value @(
+$info = @(
   "gvisor-tap-vsock: $Repo $Tag @ $Commit",
   "go: $((& $goExe version).Trim())",
   "target: windows/amd64 (CGO_ENABLED=0, -H=windowsgui, -trimpath)"
-) + ($Patches | ForEach-Object { "patch: {0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name })
+) + @($Patches | ForEach-Object { "patch: {0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name })
+Set-Content -Path (Join-Path $OutDir 'BUILDINFO.txt') -Encoding ascii -Value $info
+if (-not (Test-Path -PathType Leaf (Join-Path $OutDir 'BUILDINFO.txt'))) { throw "missing output: $OutDir\BUILDINFO.txt" }
 Write-Host $sum
