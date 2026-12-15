@@ -3,7 +3,8 @@
   Reproducible build of gvproxy.exe (gvisor-tap-vsock) for windows/amd64.
 
 .DESCRIPTION
-  Fetches gvisor-tap-vsock at the pinned tag (commit checked), downloads the
+  Fetches gvisor-tap-vsock at the pinned tag (commit checked), applies the
+  patches carried in deps/gvproxy-patches (in name order), downloads the
   pinned Go toolchain from go.dev into the work directory (SHA-256 checked; no
   admin, nothing installed system-wide), and builds ./cmd/gvproxy exactly as
   upstream's `make gvproxy-windows` target does (`-H=windowsgui`, so the
@@ -35,6 +36,8 @@ $Tag    = 'v0.9.1'
 $Commit = 'e161590892af8049457a588201bead5788f604fc'
 $GoVersion = 'go1.26.12'
 $GoSha256  = '9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4'   # go1.26.12.windows-amd64.zip
+# 0001: outbound allow/deny lists and zones-only DNS (network scopes).
+$Patches = @(Get-ChildItem -Path (Join-Path $PSScriptRoot 'gvproxy-patches') -Filter '*.patch' | Sort-Object Name)
 
 function Run([string]$exe, [string[]]$argv) {
   & $exe @argv
@@ -64,6 +67,10 @@ Run 'git' @('-C', $src, 'fetch', '--quiet', '--depth', '1', $Repo, "refs/tags/${
 Run 'git' @('-C', $src, '-c', 'advice.detachedHead=false', 'checkout', '--quiet', $Tag)
 $head = (& git -C $src rev-parse HEAD).Trim()
 if ($head -ne $Commit) { throw "tag $Tag moved: $head != $Commit" }
+foreach ($p in $Patches) {
+  Write-Host "applying $($p.Name)"
+  Run 'git' @('-C', $src, 'apply', '--whitespace=nowarn', $p.FullName)
+}
 
 # ---- Build -------------------------------------------------------------------
 $env:GOROOT = Join-Path $goRoot 'go'
@@ -90,5 +97,5 @@ Set-Content -Path (Join-Path $OutDir 'BUILDINFO.txt') -Encoding ascii -Value @(
   "gvisor-tap-vsock: $Repo $Tag @ $Commit",
   "go: $((& $goExe version).Trim())",
   "target: windows/amd64 (CGO_ENABLED=0, -H=windowsgui, -trimpath)"
-)
+) + ($Patches | ForEach-Object { "patch: {0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name })
 Write-Host $sum

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nanosb_win_net::{ApiClient, Error, Gvproxy, GvproxyConfig, Protocol};
+use nanosb_win_net::{ApiClient, Error, Gvproxy, GvproxyConfig, Protocol, Scope};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
@@ -183,6 +183,31 @@ fn live_gvproxy_lifecycle_and_loopback_only_forwards() {
         !process_alive(pid),
         "gvproxy {pid} still running after stop"
     );
+}
+
+/// The gvproxy we ship carries the outbound-policy patch: every scope's flags
+/// are accepted and gvproxy serves its API. An unpatched gvproxy exits on the
+/// unknown flags, so this fails against it.
+#[test]
+fn live_gvproxy_accepts_every_scope() {
+    let Some(exe) = gvproxy_exe() else { return };
+    for scope in [
+        Scope::Any,
+        Scope::Public,
+        Scope::Private,
+        Scope::Group,
+        Scope::None,
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = GvproxyConfig::new(&exe, d.path());
+        cfg.scope = scope;
+        let gv = Gvproxy::start(&cfg).unwrap_or_else(|e| panic!("{scope:?}: {e}"));
+        assert!(
+            gv.forwards().unwrap().is_empty(),
+            "{scope:?}: API does not answer"
+        );
+        gv.stop().unwrap();
+    }
 }
 
 /// Owner killed hard → gvproxy must die too (Job Object kill-on-close on

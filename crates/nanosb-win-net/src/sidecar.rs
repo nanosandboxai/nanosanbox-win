@@ -6,7 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::api::{ApiClient, Forward, Protocol};
-use crate::{unix_url, Error, Result};
+use crate::{unix_url, Error, Result, Scope};
 
 /// How to start one gvproxy.
 #[derive(Debug, Clone)]
@@ -18,6 +18,8 @@ pub struct GvproxyConfig {
     pub dir: PathBuf,
     /// gvproxy `-debug` logging.
     pub debug: bool,
+    /// Where the guest's outbound traffic may go.
+    pub scope: Scope,
     /// Wait this long for the sockets to appear.
     pub start_timeout: Duration,
 }
@@ -28,6 +30,7 @@ impl GvproxyConfig {
             exe: exe.into(),
             dir: dir.into(),
             debug: false,
+            scope: Scope::Any,
             start_timeout: Duration::from_secs(15),
         }
     }
@@ -62,7 +65,7 @@ impl Gvproxy {
         }
         let logf = std::fs::File::create(&log)?;
         let mut cmd = Command::new(&cfg.exe);
-        cmd.args(args(&vm_link, &api_sock, cfg.debug))
+        cmd.args(args(&vm_link, &api_sock, cfg.debug, cfg.scope))
             // Go resolves the drive-relative unix:// paths on the current drive.
             .current_dir(&cfg.dir)
             .stdin(Stdio::null())
@@ -189,8 +192,9 @@ impl Drop for Gvproxy {
     }
 }
 
-/// gvproxy command line: VM link (QEMU framing), API socket, no SSH forward.
-pub(crate) fn args(vm_link: &Path, api: &Path, debug: bool) -> Vec<String> {
+/// gvproxy command line: VM link (QEMU framing), API socket, no SSH forward,
+/// and the flags that enforce `scope`.
+pub(crate) fn args(vm_link: &Path, api: &Path, debug: bool, scope: Scope) -> Vec<String> {
     let mut a = vec![
         "-listen-qemu".to_string(),
         unix_url(vm_link),
@@ -203,6 +207,7 @@ pub(crate) fn args(vm_link: &Path, api: &Path, debug: bool) -> Vec<String> {
     if debug {
         a.push("-debug".to_string());
     }
+    a.extend(scope.gvproxy_args());
     a
 }
 
@@ -274,7 +279,12 @@ mod tests {
 
     #[test]
     fn args_disable_ssh_forward_and_use_unix_urls() {
-        let a = args(Path::new("/d/vm.sock"), Path::new("/d/api.sock"), false);
+        let a = args(
+            Path::new("/d/vm.sock"),
+            Path::new("/d/api.sock"),
+            false,
+            Scope::Any,
+        );
         assert_eq!(
             a,
             [
@@ -286,7 +296,15 @@ mod tests {
                 "-1"
             ]
         );
-        assert!(args(Path::new("a"), Path::new("b"), true).contains(&"-debug".to_string()));
+        assert!(
+            args(Path::new("a"), Path::new("b"), true, Scope::Any).contains(&"-debug".to_string())
+        );
+    }
+
+    #[test]
+    fn args_carry_the_scope_flags() {
+        let a = args(Path::new("a"), Path::new("b"), false, Scope::None);
+        assert!(a.ends_with(&Scope::None.gvproxy_args()));
     }
 
     #[test]

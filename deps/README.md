@@ -92,13 +92,16 @@ powershell -ExecutionPolicy Bypass -File deps\build-libkrunfw.ps1 -Runner <boot.
 |---|---|
 | gvisor-tap-vsock | tag `v0.9.1` @ `e161590892af8049457a588201bead5788f604fc` |
 | Go | `go1.26.12` windows/amd64 zip from go.dev, SHA-256 `9c7ccefaccc9865cc5493fb02f6eddc053d45acbc6e86f30ab6c400613d7fcf4` (unpacked into the work dir) |
+| Patches | `deps/gvproxy-patches/0001…`, applied in name order (SHA-256 of each in `BUILDINFO.txt`) |
 | Flags | upstream `gvproxy-windows` target: `-s -w -X …gitVersion=v0.9.1 -H=windowsgui`, plus `-trimpath -buildid=`, `CGO_ENABLED=0` |
 
-Expected output (two builds identical, 2026-12-11, Windows 11 VM, normal user):
+Patch `0001` adds an outbound policy for network scopes: `-outbound-allow` and
+`-outbound-deny` (CIDR prefixes, repeatable, matched after NAT, deny wins) and
+`-no-upstream-dns` (DNS answers only from zones). Without these flags gvproxy
+behaves as upstream does.
 
-```
-a75c63ab2bf42b715b07cd08394833dde8be46365f07c2d17351aaea00c8b7f2  gvproxy.exe
-```
+Expected output: two builds give the same `gvproxy.exe`; its SHA-256 is in
+`SHA256SUMS` and the release-deps run log.
 
 ```bat
 powershell -ExecutionPolicy Bypass -File deps\build-gvproxy.ps1 -OutDir C:\dev\out\gvproxy

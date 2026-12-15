@@ -14,15 +14,20 @@
 //!   bind `127.0.0.1` (never all interfaces, so no firewall prompt and no LAN
 //!   exposure).
 //!
+//! [`GvproxyConfig::scope`] limits where the guest's outbound traffic may go
+//! (see [`Scope`]); gvproxy enforces it on the host.
+//!
 //! On Windows the process is put in a Job Object with kill-on-close, so it
 //! cannot outlive its owner even if the owner is killed. The API client and
 //! the argument building are OS-neutral (unit-tested everywhere); the crate is
 //! used by nanosandbox only under `cfg(windows)`.
 
 mod api;
+mod scope;
 mod sidecar;
 
 pub use api::{dns_zones_for, ApiClient, DnsRecord, DnsZone, Forward, Protocol};
+pub use scope::{Scope, HOST_LOOPBACK, LOCAL_NETWORKS};
 pub use sidecar::{Gvproxy, GvproxyConfig};
 
 use std::net::SocketAddr;
