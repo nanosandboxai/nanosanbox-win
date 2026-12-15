@@ -113,8 +113,12 @@ try {
   # 7. A download whose zip does not match its .sha256 is refused, and
   #    nothing is installed.
   Set-Content -Path (Join-Path $site 'nanosb-windows-amd64.zip.sha256') -Value "$('0' * 64)  nanosb-windows-amd64.zip" -Encoding ascii
+  # The child's error goes to stderr; capture it without stopping this script.
+  $ErrorActionPreference = 'Continue'
   $out = & powershell -NoProfile -ExecutionPolicy Bypass -Command $oneLine 2>&1 | Out-String
-  Assert ($LASTEXITCODE -ne 0) 'a download with a wrong .sha256 was installed'
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Assert ($code -ne 0) 'a download with a wrong .sha256 was installed'
   Assert ($out -like '*SHA-256 mismatch for the downloaded*') "wrong refusal: $out"
   Assert (-not (Test-Path $env:NANOSB_HOME)) 'a refused download left files behind'
   Remove-Item Env:\NANOSB_RELEASE_URL
