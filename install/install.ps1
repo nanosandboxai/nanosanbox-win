@@ -16,12 +16,24 @@
   bin\krun-init, SHA256SUMS) or a release zip; files are verified against
   SHA256SUMS before anything is copied.
 
+  Without -Source, the release zip is downloaded from GitHub: the latest
+  release, or -Version (default: $env:NANOSB_VERSION). The zip is checked
+  against its published .sha256 first. $env:NANOSB_RELEASE_URL replaces the
+  download location (a directory URL holding nanosb-windows-amd64.zip and
+  its .sha256; file:// works), for mirrors and tests.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -c "irm https://github.com/nanosandboxai/nanosandbox/releases/latest/download/install.ps1 | iex"
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File install.ps1 -Source .\nanosb-windows-amd64.zip
 #>
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory)] [string]$Source,
+  # A release zip or an unpacked release directory; default: download it.
+  [string]$Source,
+  # The release to download when -Source is not given (e.g. 0.4.0); default: the latest.
+  [string]$Version = $env:NANOSB_VERSION,
   # Answer the HypervisorPlatform prompt: Ask (default), Yes, No.
   [ValidateSet('Ask', 'Yes', 'No')] [string]$EnableHypervisorPlatform = 'Ask',
   # Do not touch the user PATH.
@@ -38,6 +50,45 @@ function Get-NanosbHome {
 $home_ = Get-NanosbHome
 $bin = Join-Path $home_ 'bin'
 $record = Join-Path $home_ 'install.json'
+
+# ---- Download the release zip (no -Source) ---------------------------------------
+$download = $null
+if (-not $Source) {
+  $asset = 'nanosb-windows-amd64.zip'
+  $base = if ($env:NANOSB_RELEASE_URL) {
+    $env:NANOSB_RELEASE_URL.TrimEnd('/')
+  } elseif ($Version) {
+    "https://github.com/nanosandboxai/nanosandbox/releases/download/v$($Version.TrimStart('v'))"
+  } else {
+    'https://github.com/nanosandboxai/nanosandbox/releases/latest/download'
+  }
+  $download = Join-Path ([IO.Path]::GetTempPath()) "nanosb-download-$([guid]::NewGuid())"
+  New-Item -ItemType Directory -Force -Path $download | Out-Null
+  $zipPath = Join-Path $download $asset
+  Write-Host "downloading $base/$asset"
+  # Windows PowerShell 5.1 may default to TLS 1.0; GitHub needs TLS 1.2.
+  [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+  $ProgressPreference = 'SilentlyContinue'
+  function Get-Asset([string]$url, [string]$out) {
+    $u = [Uri]$url
+    if ($u.IsFile) { Copy-Item -LiteralPath $u.LocalPath -Destination $out }
+    else { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $out }
+  }
+  try {
+    Get-Asset "$base/$asset" $zipPath
+    Get-Asset "$base/$asset.sha256" "$zipPath.sha256"
+  } catch {
+    Remove-Item -Recurse -Force $download -ErrorAction SilentlyContinue
+    throw "download from $base failed: $($_.Exception.Message)"
+  }
+  $want = ((Get-Content "$zipPath.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+  $got = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+  if ($got -ne $want) {
+    Remove-Item -Recurse -Force $download -ErrorAction SilentlyContinue
+    throw "SHA-256 mismatch for the downloaded ${asset}: $got != $want"
+  }
+  $Source = $zipPath
+}
 
 # ---- Unpack and verify the source ---------------------------------------------
 $tmp = $null
@@ -80,6 +131,7 @@ try {
   Write-Host "installed $($files.Count) files into $bin"
 } finally {
   if ($tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+  if ($download) { Remove-Item -Recurse -Force $download -ErrorAction SilentlyContinue }
 }
 
 # ---- User PATH ------------------------------------------------------------------

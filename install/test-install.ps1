@@ -91,9 +91,38 @@ try {
     $got = [Environment]::GetEnvironmentVariable('Path', 'User')
     Assert ($got -eq $variant) "PATH '$variant' came back as '$got'"
   }
+  # 6. No -Source: the one-line form (`irm .../install.ps1 | iex`) downloads
+  #    the release zip, checks its .sha256 and installs it.
+  $site = Join-Path $work 'site'
+  New-Item -ItemType Directory -Force $site | Out-Null
+  Copy-Item $zip (Join-Path $site 'nanosb-windows-amd64.zip')
+  $zipSha = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+  Set-Content -Path (Join-Path $site 'nanosb-windows-amd64.zip.sha256') -Value "$zipSha  nanosb-windows-amd64.zip" -Encoding ascii
+  $env:NANOSB_RELEASE_URL = ([Uri]$site).AbsoluteUri
+  $oneLine = "Get-Content -Raw '$(Join-Path $here 'install.ps1')' | Invoke-Expression"
+  & powershell -NoProfile -ExecutionPolicy Bypass -Command $oneLine
+  Assert ($LASTEXITCODE -eq 0) "one-line install failed (exit $LASTEXITCODE)"
+  foreach ($f in Get-ChildItem -File (Join-Path $rel 'bin')) {
+    Assert (Test-Path (Join-Path $binDir $f.Name)) "one-line install: missing $($f.Name)"
+  }
+  Assert ((([Environment]::GetEnvironmentVariable('Path', 'User')) -split ';') -contains $binDir) 'one-line install: bin not on the user PATH'
+  Assert (-not (Get-ChildItem ([IO.Path]::GetTempPath()) -Filter 'nanosb-download-*' -ErrorAction SilentlyContinue)) 'download directory left behind'
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1') -RemoveData | Out-Null
+  Assert (-not (Test-Path $env:NANOSB_HOME)) 'home left behind after the one-line install'
+
+  # 7. A download whose zip does not match its .sha256 is refused, and
+  #    nothing is installed.
+  Set-Content -Path (Join-Path $site 'nanosb-windows-amd64.zip.sha256') -Value "$('0' * 64)  nanosb-windows-amd64.zip" -Encoding ascii
+  $out = & powershell -NoProfile -ExecutionPolicy Bypass -Command $oneLine 2>&1 | Out-String
+  Assert ($LASTEXITCODE -ne 0) 'a download with a wrong .sha256 was installed'
+  Assert ($out -like '*SHA-256 mismatch for the downloaded*') "wrong refusal: $out"
+  Assert (-not (Test-Path $env:NANOSB_HOME)) 'a refused download left files behind'
+  Remove-Item Env:\NANOSB_RELEASE_URL
+
   Write-Host 'INSTALL_TEST_OK'
 } finally {
   [Environment]::SetEnvironmentVariable('Path', $pathBefore, 'User')
   Remove-Item Env:\NANOSB_HOME -ErrorAction SilentlyContinue
+  Remove-Item Env:\NANOSB_RELEASE_URL -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
