@@ -9,9 +9,16 @@ executables in the package directory.
 - `New-WingetManifest.ps1` writes the three manifests (version, installer,
   defaultLocale) for a given zip, version and download URL. The installer
   SHA-256 comes from the zip itself.
-- `test-winget.ps1 -Bin <dir>` serves a zip on localhost and runs
-  `winget validate`, `winget install --manifest`, the aliases, and
-  `winget uninstall`. It prints `WINGET_TEST_OK`. Local manifests must be
+- `test-winget.ps1 -Zip <release zip>` (or `-Bin <dir>`, packed like the
+  release) serves the zip on localhost and runs `winget validate`,
+  `winget install --manifest`, every command as a new terminal finds it, and
+  `winget uninstall`. It prints `WINGET_TEST_OK`. winget links the commands
+  in `%LOCALAPPDATA%\Microsoft\WinGet\Links` with Developer Mode, and
+  otherwise adds the package directory to the user PATH.
+- winget refuses a zip whose entry names use `\` ("Archive malware scan
+  detected malware": its zip check rejects them). The release zip is packed
+  with `/` (`package.ps1` runs on PowerShell 7); never repack it with Windows
+  PowerShell's `Compress-Archive`. Local manifests must be
   enabled once per machine: `winget settings --enable LocalManifestFiles`
   (admin).
 
