@@ -127,7 +127,14 @@ try {
   if ($createdHome) { Set-Content -Path $marker -Value 'created by install.ps1' -Encoding ascii }
   $previous = @()
   if (Test-Path $record) { $previous = @((Get-Content $record -Raw | ConvertFrom-Json).files) }
-  foreach ($f in $files) { Copy-Item -Force (Join-Path $root "bin\$f") (Join-Path $bin $f) }
+  foreach ($f in $files) {
+    $dst = Join-Path $bin $f
+    Copy-Item -Force (Join-Path $root "bin\$f") $dst
+    # A zip downloaded in a browser and unpacked in Explorer marks every file
+    # as from the internet (Zone.Identifier), and SmartScreen then stops the
+    # unsigned executables. The files were just checked against SHA256SUMS.
+    Unblock-File -LiteralPath $dst
+  }
   Write-Host "installed $($files.Count) files into $bin"
 } finally {
   if ($tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }

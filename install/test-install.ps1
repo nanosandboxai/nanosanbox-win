@@ -91,6 +91,22 @@ try {
     $got = [Environment]::GetEnvironmentVariable('Path', 'User')
     Assert ($got -eq $variant) "PATH '$variant' came back as '$got'"
   }
+  # 5b. Files marked as downloaded from the internet (a browser download
+  #     unpacked in Explorer) are installed without the mark, so SmartScreen
+  #     does not stop the unsigned executables.
+  $marked = Join-Path $work 'marked'
+  Copy-Item -Recurse $rel $marked
+  foreach ($f in Get-ChildItem -File -Recurse $marked) {
+    Set-Content -LiteralPath $f.FullName -Stream Zone.Identifier -Value "[ZoneTransfer]`r`nZoneId=3"
+  }
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'install.ps1') -Source $marked -EnableHypervisorPlatform No | Out-Null
+  Assert ($LASTEXITCODE -eq 0) "install of marked files failed (exit $LASTEXITCODE)"
+  foreach ($f in Get-ChildItem -File $binDir) {
+    $zone = Get-Item -LiteralPath $f.FullName -Stream Zone.Identifier -ErrorAction SilentlyContinue
+    Assert (-not $zone) "$($f.Name) still marked as downloaded from the internet"
+  }
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1') -RemoveData | Out-Null
+
   # 6. No -Source: the one-line form (`irm .../install.ps1 | iex`) downloads
   #    the release zip, checks its .sha256 and installs it.
   $site = Join-Path $work 'site'
