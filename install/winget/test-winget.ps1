@@ -68,6 +68,7 @@ try {
   WG validate --manifest $m
   Assert ($wgExit -eq 0) "winget validate failed ($wgExit)"
 
+  $pathBefore = [Environment]::GetEnvironmentVariable('Path', 'User')
   WG install --manifest $m --accept-package-agreements --accept-source-agreements
   Assert ($wgExit -eq 0) "winget install failed ($wgExit)"
 
@@ -107,9 +108,13 @@ try {
     Assert ($LASTEXITCODE -eq 0) "nanosb --version exited $LASTEXITCODE"
   }
 
-  WG uninstall --manifest $m
+  # winget opens every configured source here; on a fresh machine the
+  # msstore source first asks for its agreements, as install does.
+  WG uninstall --manifest $m --accept-source-agreements
   Assert ($wgExit -eq 0) "winget uninstall failed ($wgExit)"
   foreach ($e in $exes) { Assert (-not (Find-Command $e)) "command $e left behind" }
+  $pathAfter = [Environment]::GetEnvironmentVariable('Path', 'User')
+  Assert ($pathAfter -eq $pathBefore) "user PATH not restored: '$pathAfter' vs '$pathBefore'"
   Write-Host 'WINGET_TEST_OK'
 } finally {
   Stop-Job $server -ErrorAction SilentlyContinue; Remove-Job -Force $server -ErrorAction SilentlyContinue
