@@ -33,7 +33,7 @@ Crates in this repo:
 |---|---|---|
 | `nanosb-win-vmm` | Boot and own one WHP microVM through libkrun 2.0: boot subprocess, console pipes, vsock bridge, pause, stop | Windows |
 | `nanosb-win-net` | `gvproxy.exe` sidecar: lifecycle, stream link to the VM, port-forward API | Windows |
-| `nanosb-ext4` | Build an ext4 image in user space from OCI layer tarballs (no mount, no admin) | Any OS (tested on Linux with `e2fsck`) |
+| `nanosb-ext4` | Moved to the `nanosandbox` repo (`crates/ext4`, 2026-12-16): disk mode now runs on macOS and Linux too | — |
 | `nanosb-win-setup` | Prerequisite checks (Windows build, x64, `HypervisorPlatform`, firmware virtualization) for `nanosb doctor` and the installer | Windows |
 
 Also here: `deps/` (pinned builds of libkrun 2.0, the libkrunfw kernel DLL,
@@ -108,7 +108,10 @@ Parity is reached when WIN-47, WIN-62 and WIN-68 pass.
 ## 5. Risks carried from the design
 
 - libkrun's WHP backend is unreleased; W1 decides. NO-GO on a required device
-  means fix upstream or activate W11.
+  means fix upstream or activate W11. **W1 result (2026-12-11): GO** — all
+  required devices pass on libkrun `main` @ `f6f5811` as a non-admin user; see
+  `docs/spike-results.md` for the follow-ups (Rust toolchain bump, `-windows`
+  kernel DLL, pause clock resync). W11 stays parked.
 - Tests on the Azure VM run as SYSTEM unless WIN-1 is done; identity and
   integrity-level paths are untested until then.
 - No CI runner can do nested virtualization on GitHub-hosted Windows; WIN-3

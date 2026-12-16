@@ -28,10 +28,27 @@ cd /Users/janvaca/devdone-labs/nanosanbox-win/scripts/vm
 ./vm-up.sh                     # start and wait until it answers
 git -C <checkout> add -A       # only committed + STAGED work is synced
 ./sync-to-vm.sh                # apply the checkout to C:\dev\nanosandbox
-./vm-cargo.sh "check -p nanosb-platform" 30
-./vm-cargo.sh "test -p nanosb-platform" 40
+./vm-cargo.sh "check -p nanosb-platform" 30              # as SYSTEM (fast)
+./vm-cargo.sh --as user "test -p nanosb-platform" 40      # as a normal user
+./vm-exec.sh --as admin --tail 20 -- 'whoami /groups'     # any command line
 ./vm-down.sh                   # ALWAYS when finished
 ```
+
+### Security contexts (`--as`)
+
+| `--as` | Runs as | Integrity | Use for |
+|---|---|---|---|
+| `system` (default) | `NT AUTHORITY\SYSTEM` | System | builds, quick checks |
+| `user` | `nanosbadmin`, UAC-limited token: Administrators deny-only, privileges stripped | Medium | **anything a real user does**: identity, DACLs, pipes, "no admin at run time" |
+| `admin` | `nanosbadmin`, full token | High | elevated-user cases (e.g. elevated server, normal client) |
+
+How: SYSTEM performs an S4U logon for `nanosbadmin` (no password) and starts
+the command with `CreateProcessAsUser` on a private window station
+(`scripts/vm/s4u-runner.cs`). The limited token is built the way UAC builds
+it. Output starts with `CONTEXT=<user> <integrity>` — check it.
+One-time VM setup for this: `./vm-ps.sh vm-setup-users.ps1` (done).
+
+Every report must name the context the result came from.
 
 - `vm-cargo.sh "<cargo args>" [tail]` prints `EXIT=<code>` and the last lines.
   The full log stays on the VM at `C:\dev\last.log`.
@@ -39,7 +56,11 @@ git -C <checkout> add -A       # only committed + STAGED work is synced
   do not pass PowerShell inline through bash quoting.
 - `sync-to-vm.sh` env: `SRC` (local checkout), `BASE` (a commit on the public
   remote), `REMOTE`, `VM_DIR`. Defaults target the nanosandbox seam worktree.
-  For this repo: `SRC=/Users/janvaca/devdone-labs/nanosanbox-win VM_DIR='C:\dev\nanosanbox-win' ./sync-to-vm.sh`.
+  For this repo: `SRC=/Users/janvaca/devdone-labs/nanosanbox-win VM_DIR='C:\dev\nanosanbox-win' ./sync-to-vm.sh`
+  (needs a BASE commit on the remote).
+- `vm-put.sh <local> 'C:\remote' [...]` copies individual files (gzip +
+  base64 through run-command, ~2.5 MB of base64 per call, SHA-256 checked).
+  Use it when there is no remote commit to sync against, or for binaries.
 
 ## Rules
 
@@ -56,15 +77,22 @@ git -C <checkout> add -A       # only committed + STAGED work is synced
    by the permission policy.
 7. **A run-command call times out after about 90 minutes** and returns only
    the last ~4 KB of output; long jobs must log to a file and be tailed.
+8. **Never run anything that can wait for input** (e.g. `schtasks /NP`,
+   prompts). A hung command blocks run-command for everyone; a VM restart
+   does not clear it. Recovery: use the managed channel
+   (`az vm run-command create --name probe --script ...`) to find and
+   `Stop-Process` the hung process.
+9. **CI:** `.github/workflows/windows-vm.yml` runs the same scripts
+   (manual + nightly), one run at a time, and always deallocates.
 
 ## What this setup does not prove
 
-- **Commands run as `NT AUTHORITY\SYSTEM`.** As SYSTEM, `OpenProcess` and
-  token reads always succeed, the home directory is the system profile, and
-  there is no UAC split. Anything about user identity, integrity levels,
-  per-user DACLs or "no admin at run time" is **not verified** by a green run.
-  Until issue WIN-1 (run as a normal user through scheduled tasks) is done,
-  say so explicitly in every report.
+- **A `--as system` run proves nothing about users.** As SYSTEM, `OpenProcess`
+  and token reads always succeed and the home is the system profile. Re-run
+  anything identity-related with `--as user`.
+- **`--as user` is a UAC-limited administrator, not a standard account.**
+  Creating a standard account needs a password, which agents must not handle.
+  Group membership and privileges match a non-elevated admin.
 - **No interactive session.** TUI, console control events and clipboard cannot
   be tested through run-command.
 - **GitHub `windows-latest` cannot run WHP** (no nested virtualization). VM

@@ -88,3 +88,14 @@ companion issue in `nanosandbox`; the crate lives here and is created by WIN-17.
 ## W11 — WSL bridge (contingency, parked)
 
 Activated only by a NO-GO in WIN-9. Scope in the design document, section 5.4.
+
+## W1 follow-ups — every spike item to PASS
+
+Added 2026-12-11 under the no-partial rule (AGENTS.md). W1 is not done until
+these pass.
+
+| ID | Title | Done when | P |
+|---|---|---|---|
+| WIN-70 | TSI: TCP connect after a UDP DNS lookup works | Root cause of "could not watch connect completion: handle already registered" in libkrun's Windows TSI fixed (fork patch + upstream PR); in the guest `nslookup example.com` followed by `wget http://example.com` succeeds 20/20 times, plus mixed UDP/TCP stress; run as the normal user | P1 |
+| WIN-71 | virtio-fs from NTFS: POSIX semantics | In the guest on a share from an NTFS directory, as the normal user without Developer Mode or symlink privilege: `ln -s` creates a symlink that reads back and survives a remount, two names differing only in case are distinct files, `chmod +x` persists, `git status` on a 10,000-file repo completes in under 2 s warm; any host-side setup (e.g. per-directory case sensitivity) is applied by our code, not by hand | P1 |
+| WIN-72 | Pause/resume keeps guest time correct | After a 10 s pause and resume, guest wall clock is within 1 s of the host (measured 10 times), with the production kernel config; mechanism (clocksource, time resync on resume) implemented in our code | P1 |
