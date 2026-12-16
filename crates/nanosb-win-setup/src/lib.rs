@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+pub mod install;
+#[cfg(windows)]
+pub mod install_win;
+
 /// Minimum Windows 11 build (21H2).
 pub const MIN_BUILD: u32 = 22000;
 /// Free space below this fails the disk check.

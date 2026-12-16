@@ -48,6 +48,14 @@ if ($rec.added_path) {
   Write-Host "removed $($rec.bin) from the user PATH"
 }
 
+# The Apps & features entry nanosb-win-setup install (the winget package)
+# registers, when it belongs to this install.
+$arpKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\nanosandbox'
+$arp = Get-ItemProperty -LiteralPath $arpKey -ErrorAction SilentlyContinue
+if ($arp -and $arp.PSObject.Properties['InstallLocation'] -and $arp.InstallLocation -eq $rec.home) {
+  Remove-Item -LiteralPath $arpKey -Force
+}
+
 Remove-Item -Force $record
 $marker = Join-Path $rec.home '.nanosb-created'
 if ($RemoveData) {
