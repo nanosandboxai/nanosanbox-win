@@ -16,13 +16,14 @@
 //! (inherited by subdirectories) and retry. The user could already delete
 //! every child one by one (Modify includes DELETE), so this widens nothing.
 //!
-//! NTFS sets the flag only on an *empty* directory unless something on the
-//! machine lifts that rule (WSL does); a clean Windows 11 refuses a directory
-//! with entries with ERROR_DIR_NOT_EMPTY. Such a directory is emptied into a
-//! staging sibling on the same volume (`<parent>\.nanosb-cs-<name>`, renames
-//! only, nothing copied), flagged, and refilled; entries keep their identity,
-//! attributes and times. If a move fails everything is moved back. A staging
-//! directory left by an interrupted run is moved back before anything else.
+//! NTFS may set the flag only on an *empty* directory: a clean Windows 11
+//! (and GitHub's windows-latest) refuses a directory with entries with
+//! ERROR_DIR_NOT_EMPTY. Such a directory is emptied into a marked staging
+//! sibling on the same volume (`<parent>\.nanosb-cs-<name>-<n>`, the first
+//! free `n`; renames only, nothing copied), flagged, and refilled; entries
+//! keep their identity, attributes and times. If a move fails everything is
+//! moved back. A marked staging directory left by an interrupted run is moved
+//! back before anything else; a directory without the marker is never used.
 //! An entry another program holds open without FILE_SHARE_DELETE cannot be
 //! moved: the share fails to prepare with that path, and nothing changes.
 //!
@@ -141,8 +142,13 @@ fn is_staging(dir: &Path) -> bool {
     dir.join(STAGING_MARKER).is_file()
 }
 
-/// `<parent>\.nanosb-cs-<name>`: fixed, so an interrupted run is found again.
-fn staging_dir(dir: &Path) -> io::Result<PathBuf> {
+/// Staging sibling names for `dir`, `<parent>\.nanosb-cs-<name>-<n>`, in
+/// the order they are tried: fixed, so an interrupted run is found again;
+/// several, so a user directory that happens to have the first name is
+/// stepped over rather than used.
+const STAGING_SLOTS: u32 = 8;
+
+fn staging_candidates(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -152,9 +158,47 @@ fn staging_dir(dir: &Path) -> io::Result<PathBuf> {
             ),
         ));
     };
-    let mut staged = OsString::from(STAGING_PREFIX);
-    staged.push(name);
-    Ok(parent.join(staged))
+    Ok((0..STAGING_SLOTS)
+        .map(|n| {
+            let mut staged = OsString::from(STAGING_PREFIX);
+            staged.push(name);
+            staged.push(format!("-{n}"));
+            parent.join(staged)
+        })
+        .collect())
+}
+
+/// Creates the first free staging candidate and marks it as ours.
+fn create_staging(dir: &Path) -> io::Result<PathBuf> {
+    for staging in staging_candidates(dir)? {
+        match std::fs::create_dir(&staging) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("create {}: {e}", staging.display()),
+                ))
+            }
+        }
+        // Only this directory, just created and empty, is ever removed here.
+        if let Err(e) = std::fs::write(staging.join(STAGING_MARKER), b"") {
+            let _ = std::fs::remove_dir(&staging);
+            return Err(io::Error::new(
+                e.kind(),
+                format!("mark {}: {e}", staging.display()),
+            ));
+        }
+        return Ok(staging);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "no free staging name next to {} ({STAGING_PREFIX}<name>-0..{} all exist)",
+            dir.display(),
+            STAGING_SLOTS - 1
+        ),
+    ))
 }
 
 /// Rename without replacing anything; both paths on the same volume.
@@ -205,14 +249,8 @@ fn move_all(names: &[OsString], from: &Path, to: &Path) -> io::Result<()> {
 
 /// Empty `dir` into its staging sibling, set the flag, move the entries back.
 fn set_case_sensitive_by_emptying(dir: &Path) -> io::Result<()> {
-    let staging = staging_dir(dir)?;
     let names = entry_names(dir)?;
-    std::fs::create_dir(&staging)
-        .and_then(|()| std::fs::write(staging.join(STAGING_MARKER), b""))
-        .map_err(|e| {
-            let _ = std::fs::remove_dir(&staging);
-            io::Error::new(e.kind(), format!("create {}: {e}", staging.display()))
-        })?;
+    let staging = create_staging(dir)?;
     crate::log::line(&format!(
         "{} is not empty: moving {} entries through {} to make it case-sensitive",
         dir.display(),
@@ -236,22 +274,22 @@ fn set_case_sensitive_by_emptying(dir: &Path) -> io::Result<()> {
 }
 
 /// Move back what an interrupted [`set_case_sensitive_by_emptying`] left in
-/// the staging sibling of `dir`.
+/// a staging sibling of `dir`.
 fn recover_staging(dir: &Path) -> io::Result<()> {
-    let Ok(staging) = staging_dir(dir) else {
+    let Ok(candidates) = staging_candidates(dir) else {
         return Ok(());
     };
-    if !is_staging(&staging) {
-        return Ok(());
+    for staging in candidates.iter().filter(|c| is_staging(c)) {
+        let names = entry_names(staging)?;
+        crate::log::line(&format!(
+            "moving {} entries back from {} (left by an interrupted run)",
+            names.len(),
+            staging.display()
+        ));
+        move_all(&names, staging, dir)?;
+        remove_staging(staging)?;
     }
-    let names = entry_names(&staging)?;
-    crate::log::line(&format!(
-        "moving {} entries back from {} (left by an interrupted run)",
-        names.len(),
-        staging.display()
-    ));
-    move_all(&names, &staging, dir)?;
-    remove_staging(&staging)
+    Ok(())
 }
 
 fn wide(p: &Path) -> Vec<u16> {
@@ -457,7 +495,7 @@ mod tests {
         let root = t.path().join("share");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("stayed"), b"1").unwrap();
-        let staging = staging_dir(&root).unwrap();
+        let staging = staging_candidates(&root).unwrap().remove(0);
         std::fs::create_dir_all(staging.join("moved-dir")).unwrap();
         std::fs::write(staging.join(STAGING_MARKER), b"").unwrap();
         std::fs::write(staging.join("moved"), b"2").unwrap();
@@ -475,10 +513,21 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("share");
         tree(&root);
-        let lookalike = staging_dir(&root).unwrap();
+        let lookalike = staging_candidates(&root).unwrap().remove(0);
         std::fs::create_dir(&lookalike).unwrap();
         std::fs::write(lookalike.join("mine"), b"user data").unwrap();
         make_tree_case_sensitive(&root).unwrap();
+        // Forced through the emptying path with the first name taken.
+        std::fs::create_dir(root.join("full")).unwrap();
+        std::fs::write(root.join("full").join("f"), b"f").unwrap();
+        let taken = staging_candidates(&root.join("full")).unwrap().remove(0);
+        std::fs::create_dir(&taken).unwrap();
+        set_case_sensitive_by_emptying(&root.join("full")).unwrap();
+        assert!(
+            taken.is_dir() && std::fs::read_dir(&taken).unwrap().next().is_none(),
+            "empty lookalike changed"
+        );
+        assert_eq!(std::fs::read(root.join("full").join("f")).unwrap(), b"f");
         assert_eq!(std::fs::read(lookalike.join("mine")).unwrap(), b"user data");
         assert!(!root.join("mine").exists());
         assert_tree(&root);
