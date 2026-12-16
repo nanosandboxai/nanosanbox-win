@@ -33,7 +33,7 @@ Crates in this repo:
 |---|---|---|
 | `nanosb-win-vmm` | Boot and own one WHP microVM through libkrun 2.0: boot subprocess, console pipes, vsock bridge, pause, stop | Windows |
 | `nanosb-win-net` | `gvproxy.exe` sidecar: lifecycle, stream link to the VM, port-forward API | Windows |
-| `nanosb-ext4` | Build an ext4 image in user space from OCI layer tarballs (no mount, no admin) | Any OS (tested on Linux with `e2fsck`) |
+| `nanosb-ext4` | Moved to the `nanosandbox` repo (`crates/ext4`, 2026-12-16): disk mode now runs on macOS and Linux too | — |
 | `nanosb-win-setup` | Prerequisite checks (Windows build, x64, `HypervisorPlatform`, firmware virtualization) for `nanosb doctor` and the installer | Windows |
 
 Also here: `deps/` (pinned builds of libkrun 2.0, the libkrunfw kernel DLL,

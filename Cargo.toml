@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/nanosb-win-vmm",
     "crates/nanosb-win-net",
-    "crates/nanosb-ext4",
     "crates/nanosb-win-setup",
 ]
 

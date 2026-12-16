@@ -58,7 +58,7 @@ impl std::str::FromStr for DiskFormat {
 /// A disk image attached through virtio-blk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Disk {
-    /// Image file, e.g. a raw (sparse) ext4 image from `nanosb-ext4`.
+    /// Image file, e.g. a raw (sparse) ext4 image built by nanosandbox (`nanosb-ext4`).
     pub path: PathBuf,
     /// Attach read-only. A read-only ext4 root is mounted `ro,noload`.
     #[serde(default)]
