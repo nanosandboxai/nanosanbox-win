@@ -169,7 +169,11 @@ $rec = [ordered]@{
   created_home = [bool](Test-Path (Join-Path $home_ '.nanosb-created'))
   installed_at = (Get-Date).ToUniversalTime().ToString('o')
 }
-$rec | ConvertTo-Json | Set-Content -Path $record -Encoding ascii
+# ASCII with every other character as \uXXXX: Windows PowerShell's
+# ConvertTo-Json leaves "ü" as is, and -Encoding ascii would store it as "?"
+# (a non-ASCII home could then not be uninstalled).
+$json = [regex]::Replace(($rec | ConvertTo-Json), '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+Set-Content -Path $record -Value $json -Encoding ascii
 
 # ---- Prerequisites ----------------------------------------------------------------
 $setup = Join-Path $bin 'nanosb-win-setup.exe'

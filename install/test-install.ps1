@@ -91,6 +91,8 @@ try {
     $got = [Environment]::GetEnvironmentVariable('Path', 'User')
     Assert ($got -eq $variant) "PATH '$variant' came back as '$got'"
   }
+  # Back to the user's own value for the cases below.
+  [Environment]::SetEnvironmentVariable('Path', $pathBefore, 'User')
   # 5b. Files marked as downloaded from the internet (a browser download
   #     unpacked in Explorer) are installed without the mark, so SmartScreen
   #     does not stop the unsigned executables.
@@ -156,9 +158,31 @@ try {
   Assert ($out -like '*nanosb-win-setup.exe could not run*') "wrong error for a check that cannot run: $out"
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1') -RemoveData | Out-Null
   Assert (-not (Test-Path $env:NANOSB_HOME)) 'home left behind after a failed check'
-  Assert ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $pathBefore) 'user PATH not restored after a failed check'
+  Assert ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $pathBefore) "user PATH not restored after a failed check: '$([Environment]::GetEnvironmentVariable('Path', 'User'))' vs '$pathBefore'"
+
+  # 9. A home with a space and non-ASCII characters: the record keeps the
+  #    real path, and both uninstall.ps1 and the installed
+  #    nanosb-win-setup uninstall restore the user PATH from it.
+  $env:NANOSB_HOME = Join-Path $work "home $([char]0xFC) $([char]0x4E2D)"
+  $wide = Join-Path $env:NANOSB_HOME 'bin'
+  foreach ($remover in 'uninstall.ps1', 'nanosb-win-setup') {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'install.ps1') -Source $zip -EnableHypervisorPlatform No | Out-Null
+    Assert (Test-Path (Join-Path $wide 'nanosb-win-setup.exe')) "not installed into $wide"
+    $r = Get-Content (Join-Path $env:NANOSB_HOME 'install.json') -Raw | ConvertFrom-Json
+    Assert ($r.bin -eq $wide) "record bin '$($r.bin)' is not '$wide'"
+    Assert (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains $wide) "$wide not on the user PATH"
+    if ($remover -eq 'uninstall.ps1') {
+      & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1') -RemoveData | Out-Null
+    } else {
+      & (Join-Path $wide 'nanosb-win-setup.exe') uninstall --home $env:NANOSB_HOME --remove-data | Out-Null
+      Assert ($LASTEXITCODE -eq 0) "nanosb-win-setup uninstall exited $LASTEXITCODE"
+    }
+    Assert (-not (Test-Path $env:NANOSB_HOME)) "non-ASCII home left behind ($remover)"
+    Assert ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $pathBefore) "user PATH not restored for a non-ASCII home ($remover)"
+  }
 
   Write-Host 'INSTALL_TEST_OK'
+
 } finally {
   [Environment]::SetEnvironmentVariable('Path', $pathBefore, 'User')
   Remove-Item Env:\NANOSB_HOME -ErrorAction SilentlyContinue

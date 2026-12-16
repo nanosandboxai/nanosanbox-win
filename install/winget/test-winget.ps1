@@ -15,6 +15,15 @@
   Needs no nanosandbox installed for the current user (it installs into
   the default home).
 
+  winget marks a download from a local manifest as from the Internet
+  (ZoneId=3; its later re-zoning fails to remove that mark), and the
+  Windows shell then stops the unsigned nested installer with a security
+  prompt nobody can answer here. From the community source (trusted)
+  winget marks it ZoneId=2 and no prompt appears. To test that path, the
+  current user's Internet zone allows launching files without the prompt
+  (URL action 1806 = 0) while the test runs; the previous value is
+  restored afterwards.
+
   Needs local manifests enabled once per machine (admin):
     winget settings --enable LocalManifestFiles
 #>
@@ -22,7 +31,18 @@ param([string]$Bin, [string]$Zip, [int]$Port = 18731)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 function Assert($c, $m) { if (-not $c) { throw "ASSERT: $m" } }
-function WG { & winget @args --disable-interactivity; $script:wgExit = $LASTEXITCODE }
+# winget with a time limit: a prompt nobody can answer (e.g. the shell's
+# security warning) fails the test instead of hanging it.
+function WG {
+  $a = @($args) + '--disable-interactivity' | ForEach-Object { if ("$_" -match '\s') { '"' + $_ + '"' } else { "$_" } }
+  $p = Start-Process winget -ArgumentList $a -NoNewWindow -PassThru
+  $null = $p.Handle   # keep the handle, or Windows PowerShell loses ExitCode
+  if (-not $p.WaitForExit(600000)) {
+    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    throw "ASSERT: winget $($args[0]) did not finish in 10 minutes"
+  }
+  $script:wgExit = $p.ExitCode
+}
 
 $id = 'NanosandboxAI.Nanosandbox.Test'
 $work = Join-Path ([IO.Path]::GetTempPath()) "nanosb-winget-$([guid]::NewGuid())"
@@ -78,7 +98,10 @@ $server = Start-Job -ArgumentList $zipFile, $Port -ScriptBlock {
     $ctx.Response.Close()
   }
 }
+$zoneKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings\Zones\3'
+$launchBefore = (Get-ItemProperty $zoneKey -Name 1806 -ErrorAction SilentlyContinue)
 try {
+  New-ItemProperty -Force -Path $zoneKey -Name 1806 -PropertyType DWord -Value 0 | Out-Null
   Start-Sleep 2
   $m = Join-Path $work 'manifests'
   & (Join-Path $PSScriptRoot 'New-WingetManifest.ps1') -Zip $zipFile `
@@ -118,8 +141,10 @@ try {
   Assert ($arp.DisplayVersion -eq $version) "Apps & features version '$($arp.DisplayVersion)', expected $version"
   Assert ($arp.InstallLocation -eq $nanosbHome) "Apps & features location '$($arp.InstallLocation)'"
   Write-Host "Apps & features: $($arp.DisplayName) $($arp.DisplayVersion): $($arp.QuietUninstallString)"
-  $listed = (& winget list --id $id --disable-interactivity --accept-source-agreements | Out-String)
-  Assert ($listed -match [regex]::Escape($id)) "winget list does not show $id"
+  # winget finds the install through the Apps & features entry (from a
+  # local manifest it is listed by that entry, ARP\User\X64\nanosandbox).
+  $listed = (& winget list nanosandbox --disable-interactivity --accept-source-agreements | Out-String -Width 300)
+  Assert ($listed -match "nanosandbox\s+\S+\s+$([regex]::Escape($version))") "winget list does not show nanosandbox $version`n$listed"
   if ($exes -contains 'nanosb-win-setup') {
     & $found['nanosb-win-setup'] check --json | Out-Null
     Assert ($LASTEXITCODE -eq 0) "nanosb-win-setup exited $LASTEXITCODE"
@@ -147,9 +172,11 @@ try {
     if (-not $left) { break }
     Start-Sleep 1
   } while ((Get-Date) -lt $deadline)
-  Assert (-not $left) "uninstaller left behind: $($left.FullName -join ', ')"
+  if ($left) { throw "ASSERT: uninstaller left behind: $(@($left | ForEach-Object FullName) -join ', ')" }
   Write-Host 'WINGET_TEST_OK'
 } finally {
+  if ($launchBefore) { Set-ItemProperty -Path $zoneKey -Name 1806 -Value $launchBefore.'1806' }
+  else { Remove-ItemProperty -Path $zoneKey -Name 1806 -ErrorAction SilentlyContinue }
   Stop-Job $server -ErrorAction SilentlyContinue; Remove-Job -Force $server -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
