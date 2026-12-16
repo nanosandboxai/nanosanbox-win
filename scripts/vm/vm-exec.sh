@@ -45,7 +45,7 @@ $vcvars = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Aux
   "call `"$vcvars`" >nul",
   'set RUSTUP_HOME=C:\rust\rustup',
   'set CARGO_HOME=C:\rust\cargo',
-  'set PATH=C:\rust\cargo\bin;C:\Program Files\Git\cmd;%PATH%',
+  'set PATH=C:\rust\cargo\bin;C:\Program Files\Git\cmd;C:\Program Files\LLVM\bin;%PATH%',
   'set CARGO_TERM_COLOR=never',
   "cd /d `"$dir`"",
   ">`"$base.ctx`" whoami",
