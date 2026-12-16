@@ -139,6 +139,25 @@ try {
   Assert (-not (Test-Path $env:NANOSB_HOME)) 'a refused download left files behind'
   Remove-Item Env:\NANOSB_RELEASE_URL
 
+  # 8. A machine check that cannot run (e.g. a DLL it needs is missing) is
+  #    reported as such, not as a broken report; uninstall still works.
+  $noRun = Join-Path $work 'norun'
+  Copy-Item -Recurse $rel $noRun
+  Copy-Item -Force (Join-Path $env:SystemRoot 'System32\whoami.exe') (Join-Path $noRun 'bin\nanosb-win-setup.exe')
+  $sums = Get-ChildItem -File (Join-Path $noRun 'bin') | ForEach-Object {
+    '{0}  bin/{1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name
+  }
+  Set-Content -Path (Join-Path $noRun 'SHA256SUMS') -Value $sums -Encoding ascii
+  $ErrorActionPreference = 'Continue'
+  $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'install.ps1') -Source $noRun -EnableHypervisorPlatform No 2>&1 | Out-String
+  $code = $LASTEXITCODE
+  $ErrorActionPreference = 'Stop'
+  Assert ($code -ne 0) 'install succeeded although the machine check could not run'
+  Assert ($out -like '*nanosb-win-setup.exe could not run*') "wrong error for a check that cannot run: $out"
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'uninstall.ps1') -RemoveData | Out-Null
+  Assert (-not (Test-Path $env:NANOSB_HOME)) 'home left behind after a failed check'
+  Assert ([Environment]::GetEnvironmentVariable('Path', 'User') -eq $pathBefore) 'user PATH not restored after a failed check'
+
   Write-Host 'INSTALL_TEST_OK'
 } finally {
   [Environment]::SetEnvironmentVariable('Path', $pathBefore, 'User')

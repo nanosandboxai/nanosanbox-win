@@ -48,6 +48,8 @@ try {
     New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
     Copy-Item -LiteralPath $files[$rel] -Destination $dst
   }
+  # Every binary must start on a clean Windows (no Visual C++ Redistributable).
+  & (Join-Path $PSScriptRoot 'check-pe-imports.ps1') -Path (Get-ChildItem -File (Join-Path $stage 'bin')).FullName
   $kernelTar = Get-ChildItem -Path $kf -Filter 'linux-*.tar.gz' | Select-Object -First 1
   if (-not $kernelTar) { throw "kernel source tarball missing in $kf" }
   $kfCommit = (Get-Content "$kf\libkrunfw.commit").Trim()

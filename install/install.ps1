@@ -175,7 +175,15 @@ $rec | ConvertTo-Json | Set-Content -Path $record -Encoding ascii
 $setup = Join-Path $bin 'nanosb-win-setup.exe'
 if (-not (Test-Path $setup)) { throw "nanosb-win-setup.exe not in the release" }
 $json = & $setup check --json --deps $bin --home $home_
-$report = ($json -join "`n") | ConvertFrom-Json
+$setupExit = $LASTEXITCODE
+$report = $null
+try { $report = ($json -join "`n") | ConvertFrom-Json } catch { }
+if (-not $report -or -not $report.PSObject.Properties['checks']) {
+  # The check did not run at all: report why instead of failing on its output.
+  $code = '0x{0:X8}' -f $setupExit
+  $why = if ($setupExit -eq -1073741515) { 'a DLL it needs is missing (STATUS_DLL_NOT_FOUND)' } else { "it exited with $code and printed no report" }
+  throw "nanosandbox was copied to $bin, but nanosb-win-setup.exe could not run: $why. Remove it with uninstall.ps1 and report this with the release version."
+}
 foreach ($c in $report.checks) {
   $tag = $c.status.ToUpper()
   Write-Host ("[{0}] {1}: {2}" -f $tag, $c.title, $c.detail)

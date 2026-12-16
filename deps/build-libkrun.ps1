@@ -84,9 +84,12 @@ $env:PATH = "$LlvmDir\bin;$env:PATH"
 $env:LIBCLANG_PATH = "$LlvmDir\bin"
 $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = 'clang'
 $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = '-C link-arg=-target -C link-arg=x86_64-linux-gnu -C link-arg=-fuse-ld=lld'
+# Static C runtime: a clean Windows has no Visual C++ Redistributable
+# (vcruntime140.dll); check-pe-imports.ps1 below enforces it.
 # Reproducibility: no PE timestamps, no build paths in the binary.
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = @(
+  '-C target-feature=+crt-static',
   '-C link-arg=/Brepro',
   "--remap-path-prefix=$src=/libkrun",
   "--remap-path-prefix=$cargoHome=/cargo"
@@ -135,6 +138,7 @@ Copy-Item (Join-Path $src 'LICENSE') (Join-Path $OutDir 'LICENSE-libkrun.txt') -
 foreach ($f in 'krun.dll', 'krun.dll.lib', 'libkrun.h', 'krun-init', 'LICENSE-libkrun.txt') {
   if (-not (Test-Path -PathType Leaf (Join-Path $OutDir $f))) { throw "missing output: $OutDir\$f" }
 }
+& (Join-Path $PSScriptRoot 'check-pe-imports.ps1') -Path (Join-Path $OutDir 'krun.dll')
 
 $files = 'krun.dll', 'krun.dll.lib', 'libkrun.h', 'krun-init'
 $sums = foreach ($f in $files) {

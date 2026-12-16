@@ -13,6 +13,7 @@ Run on Windows 11 x64 as a normal user (no admin). Outputs go to `deps/out/`
 | Features | `blk,net,ffi` (krun.dll); `timesync` (krun-init) |
 | Outputs | `krun.dll`, `krun.dll.lib`, `libkrun.h`; `krun-init`: the patched guest init (static x86_64 musl ELF, no extension), shipped as `bin\krun-init` next to `krun.dll`. `nanosb-win-vmm` boots every guest with it instead of the init embedded by `krun-init-blob`, because patches 0004 (guest exit code with a block-device root) and 0005 (console reopened on the final /dev, so `tty`/ttyname() work) live in it; a missing `krun-init` is a typed spec error, never a silent fallback. |
 | Toolchain | Rust 1.100.1 + `x86_64-unknown-linux-musl` target, LLVM 23.1.7 (`C:\llvm`), VS 2022 Build Tools |
+| C runtime | static (`-C target-feature=+crt-static`): `krun.dll` must not import `vcruntime140.dll`, which a clean Windows 11 lacks; `check-pe-imports.ps1` checks it here and in `package-deps.ps1` |
 
 Reproducible (`/Brepro`, remapped paths) for a given build environment: the
 MSVC linker and Windows SDK versions are part of the input. `krun-init` is
