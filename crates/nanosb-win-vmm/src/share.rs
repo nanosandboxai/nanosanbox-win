@@ -16,6 +16,16 @@
 //! (inherited by subdirectories) and retry. The user could already delete
 //! every child one by one (Modify includes DELETE), so this widens nothing.
 //!
+//! NTFS sets the flag only on an *empty* directory unless something on the
+//! machine lifts that rule (WSL does); a clean Windows 11 refuses a directory
+//! with entries with ERROR_DIR_NOT_EMPTY. Such a directory is emptied into a
+//! staging sibling on the same volume (`<parent>\.nanosb-cs-<name>`, renames
+//! only, nothing copied), flagged, and refilled; entries keep their identity,
+//! attributes and times. If a move fails everything is moved back. A staging
+//! directory left by an interrupted run is moved back before anything else.
+//! An entry another program holds open without FILE_SHARE_DELETE cannot be
+//! moved: the share fails to prepare with that path, and nothing changes.
+//!
 //! A read-only share is left as it is: the guest cannot create names in it,
 //! so it never needs the flag, and the host directory may be one the user
 //! can only read (owned by SYSTEM or Administrators), where neither the flag
@@ -23,13 +33,15 @@
 //! and serves entries read-only, so read access is all it needs;
 //! [`check_readable`] makes a share the user cannot list fail at boot with
 //! the reason.
+use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{
-    LocalFree, ERROR_ACCESS_DENIED, ERROR_SUCCESS, GENERIC_READ, INVALID_HANDLE_VALUE,
+    LocalFree, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_SUCCESS, GENERIC_READ,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Security::Authorization::{
     GetNamedSecurityInfoW, SetEntriesInAclW, SetNamedSecurityInfoW, EXPLICIT_ACCESS_W,
@@ -39,10 +51,10 @@ use windows_sys::Win32::Security::{
     ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileCaseSensitiveInfo, GetFileInformationByHandleEx, SetFileInformationByHandle,
-    FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    CreateFileW, FileCaseSensitiveInfo, GetFileInformationByHandleEx, MoveFileExW,
+    SetFileInformationByHandle, FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
 };
 
 const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
@@ -66,38 +78,180 @@ fn open_dir(p: &Path) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(h) })
 }
 
-/// Whether `dir` is case-sensitive; sets the flag when it is not.
+/// Whether `dir` is case-sensitive; sets the flag when it is not (emptying
+/// and refilling a directory NTFS refuses because it has entries).
 fn ensure_case_sensitive(dir: &Path) -> io::Result<bool> {
-    let h = open_dir(dir)?;
+    recover_staging(dir)?;
+    if is_case_sensitive(dir)? {
+        return Ok(false);
+    }
+    match set_case_sensitive(dir) {
+        Err(e) if e.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY as i32) => {
+            set_case_sensitive_by_emptying(dir)?
+        }
+        r => r?,
+    }
+    Ok(true)
+}
+
+fn read_flags(h: &OwnedHandle) -> io::Result<FILE_CASE_SENSITIVE_INFO> {
     let mut info = FILE_CASE_SENSITIVE_INFO { Flags: 0 };
-    let size = std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32;
     let ok = unsafe {
         GetFileInformationByHandleEx(
             h.as_raw_handle(),
             FileCaseSensitiveInfo,
             (&raw mut info).cast(),
-            size,
+            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
         )
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    if info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0 {
-        return Ok(false);
-    }
+    Ok(info)
+}
+
+fn is_case_sensitive(dir: &Path) -> io::Result<bool> {
+    Ok(read_flags(&open_dir(dir)?)?.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0)
+}
+
+fn set_case_sensitive(dir: &Path) -> io::Result<()> {
+    let h = open_dir(dir)?;
+    let mut info = read_flags(&h)?;
     info.Flags |= FILE_CS_FLAG_CASE_SENSITIVE_DIR;
     let ok = unsafe {
         SetFileInformationByHandle(
             h.as_raw_handle(),
             FileCaseSensitiveInfo,
             (&raw const info).cast(),
-            size,
+            std::mem::size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
         )
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(true)
+    Ok(())
+}
+
+const STAGING_PREFIX: &str = ".nanosb-cs-";
+/// Written into a staging directory first: only a directory holding it is
+/// ever treated as ours (recovered, skipped by the walk).
+const STAGING_MARKER: &str = ".nanosb-cs-staging";
+
+fn is_staging(dir: &Path) -> bool {
+    dir.join(STAGING_MARKER).is_file()
+}
+
+/// `<parent>\.nanosb-cs-<name>`: fixed, so an interrupted run is found again.
+fn staging_dir(dir: &Path) -> io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not empty and has no parent to stage its entries in",
+                dir.display()
+            ),
+        ));
+    };
+    let mut staged = OsString::from(STAGING_PREFIX);
+    staged.push(name);
+    Ok(parent.join(staged))
+}
+
+/// Rename without replacing anything; both paths on the same volume.
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    if unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) } == 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("move {} to {}: {e}", from.display(), to.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn entry_names(dir: &Path) -> io::Result<Vec<OsString>> {
+    std::fs::read_dir(dir)?
+        .map(|e| e.map(|e| e.file_name()))
+        .filter(|n| !matches!(n, Ok(n) if n == STAGING_MARKER))
+        .collect()
+}
+
+fn remove_staging(staging: &Path) -> io::Result<()> {
+    std::fs::remove_file(staging.join(STAGING_MARKER))?;
+    std::fs::remove_dir(staging)
+}
+
+/// Moves `names` from `from` to `to`; on the first failure moves back the
+/// ones already moved and returns the failure.
+fn move_all(names: &[OsString], from: &Path, to: &Path) -> io::Result<()> {
+    for (i, n) in names.iter().enumerate() {
+        if let Err(e) = move_no_replace(&from.join(n), &to.join(n)) {
+            for done in names[..i].iter().rev() {
+                move_no_replace(&to.join(done), &from.join(done)).map_err(|b| {
+                    io::Error::new(
+                        b.kind(),
+                        format!(
+                            "{e}; and moving back failed: {b} (entries left in {})",
+                            to.display()
+                        ),
+                    )
+                })?;
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Empty `dir` into its staging sibling, set the flag, move the entries back.
+fn set_case_sensitive_by_emptying(dir: &Path) -> io::Result<()> {
+    let staging = staging_dir(dir)?;
+    let names = entry_names(dir)?;
+    std::fs::create_dir(&staging)
+        .and_then(|()| std::fs::write(staging.join(STAGING_MARKER), b""))
+        .map_err(|e| {
+            let _ = std::fs::remove_dir(&staging);
+            io::Error::new(e.kind(), format!("create {}: {e}", staging.display()))
+        })?;
+    crate::log::line(&format!(
+        "{} is not empty: moving {} entries through {} to make it case-sensitive",
+        dir.display(),
+        names.len(),
+        staging.display()
+    ));
+    if let Err(e) = move_all(&names, dir, &staging) {
+        let _ = remove_staging(&staging);
+        return Err(e);
+    }
+    let flagged = set_case_sensitive(dir);
+    // Back in either case; nothing may stay in the staging directory.
+    move_all(&names, &staging, dir).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("{e} (remaining entries are in {})", staging.display()),
+        )
+    })?;
+    remove_staging(&staging)?;
+    flagged
+}
+
+/// Move back what an interrupted [`set_case_sensitive_by_emptying`] left in
+/// the staging sibling of `dir`.
+fn recover_staging(dir: &Path) -> io::Result<()> {
+    let Ok(staging) = staging_dir(dir) else {
+        return Ok(());
+    };
+    if !is_staging(&staging) {
+        return Ok(());
+    }
+    let names = entry_names(&staging)?;
+    crate::log::line(&format!(
+        "moving {} entries back from {} (left by an interrupted run)",
+        names.len(),
+        staging.display()
+    ));
+    move_all(&names, &staging, dir)?;
+    remove_staging(&staging)
 }
 
 fn wide(p: &Path) -> Vec<u16> {
@@ -214,10 +368,144 @@ fn walk(root: &Path) -> io::Result<(usize, usize)> {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let ft = entry.file_type()?;
-            if ft.is_dir() && !ft.is_symlink() {
+            if ft.is_dir() && !ft.is_symlink() && !is_staging(&entry.path()) {
                 stack.push(entry.path());
             }
         }
     }
     Ok((seen, changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn tree(root: &Path) {
+        std::fs::create_dir_all(root.join("sub").join("deep")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("Name With Space Vaća.txt"), b"n").unwrap();
+        std::fs::write(root.join("sub").join("inner.txt"), b"inner").unwrap();
+        std::fs::write(root.join("sub").join("deep").join("x"), b"x").unwrap();
+    }
+
+    fn assert_tree(root: &Path) {
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"a");
+        assert_eq!(
+            std::fs::read(root.join("Name With Space Vaća.txt")).unwrap(),
+            b"n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("sub").join("inner.txt")).unwrap(),
+            b"inner"
+        );
+        assert_eq!(
+            std::fs::read(root.join("sub").join("deep").join("x")).unwrap(),
+            b"x"
+        );
+    }
+
+    fn no_staging_left(parent: &Path) {
+        let left: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(STAGING_PREFIX))
+            .collect();
+        assert!(left.is_empty(), "staging left behind: {left:?}");
+    }
+
+    #[test]
+    fn populated_tree_becomes_case_sensitive_with_contents_kept() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("share");
+        tree(&root);
+        let (seen, changed) = make_tree_case_sensitive(&root).unwrap();
+        assert_eq!((seen, changed), (3, 3));
+        for d in [
+            root.clone(),
+            root.join("sub"),
+            root.join("sub").join("deep"),
+        ] {
+            assert!(is_case_sensitive(&d).unwrap(), "{}", d.display());
+        }
+        assert_tree(&root);
+        no_staging_left(t.path());
+        // Names that differ only in case are now distinct files.
+        std::fs::write(root.join("A.txt"), b"A").unwrap();
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(root.join("A.txt")).unwrap(), b"A");
+        // A second run changes nothing.
+        assert_eq!(make_tree_case_sensitive(&root).unwrap(), (3, 0));
+    }
+
+    /// The path a clean Windows takes (ERROR_DIR_NOT_EMPTY), forced here so
+    /// it runs on any machine.
+    #[test]
+    fn emptying_and_refilling_keeps_every_entry() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("share");
+        tree(&root);
+        set_case_sensitive_by_emptying(&root).unwrap();
+        assert!(is_case_sensitive(&root).unwrap());
+        assert_tree(&root);
+        no_staging_left(t.path());
+    }
+
+    #[test]
+    fn interrupted_run_is_recovered() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("share");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("stayed"), b"1").unwrap();
+        let staging = staging_dir(&root).unwrap();
+        std::fs::create_dir_all(staging.join("moved-dir")).unwrap();
+        std::fs::write(staging.join(STAGING_MARKER), b"").unwrap();
+        std::fs::write(staging.join("moved"), b"2").unwrap();
+        make_tree_case_sensitive(&root).unwrap();
+        assert_eq!(std::fs::read(root.join("stayed")).unwrap(), b"1");
+        assert_eq!(std::fs::read(root.join("moved")).unwrap(), b"2");
+        assert!(root.join("moved-dir").is_dir());
+        assert!(!root.join(STAGING_MARKER).exists());
+        assert!(is_case_sensitive(&root.join("moved-dir")).unwrap());
+        no_staging_left(t.path());
+    }
+
+    #[test]
+    fn lookalike_directory_without_marker_is_left_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("share");
+        tree(&root);
+        let lookalike = staging_dir(&root).unwrap();
+        std::fs::create_dir(&lookalike).unwrap();
+        std::fs::write(lookalike.join("mine"), b"user data").unwrap();
+        make_tree_case_sensitive(&root).unwrap();
+        assert_eq!(std::fs::read(lookalike.join("mine")).unwrap(), b"user data");
+        assert!(!root.join("mine").exists());
+        assert_tree(&root);
+    }
+
+    /// A file held open without FILE_SHARE_DELETE cannot be moved: the call
+    /// fails naming it, and the directory is exactly as it was.
+    #[test]
+    fn entry_in_use_fails_and_changes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("share");
+        tree(&root);
+        for i in 0..5 {
+            std::fs::write(root.join(format!("f{i}")), b"f").unwrap();
+        }
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(root.join("f2"))
+            .unwrap();
+        let e = set_case_sensitive_by_emptying(&root).unwrap_err();
+        assert!(e.to_string().contains("f2"), "{e}");
+        assert!(!is_case_sensitive(&root).unwrap());
+        assert_tree(&root);
+        for i in 0..5 {
+            assert!(root.join(format!("f{i}")).is_file(), "f{i} missing");
+        }
+        no_staging_left(t.path());
+    }
 }
