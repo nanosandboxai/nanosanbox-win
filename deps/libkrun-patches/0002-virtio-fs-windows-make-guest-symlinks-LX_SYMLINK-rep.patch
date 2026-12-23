@@ -19,8 +19,8 @@ follow those), and otherwise make the link the way WSL does: a file with an
 IO_REPARSE_TAG_LX_SYMLINK reparse point whose payload is
 `[version: u32 = 2][target bytes]`. Setting a non-symlink reparse tag needs
 only write access to the new file, so it works for any user; the target is
-stored verbatim (absolute and `..` targets included) and the host never
-follows it, the guest resolves it. Readers already treated LX_SYMLINK as a
+stored verbatim (absolute and `..` targets included). Ordinary Windows
+programs do not follow it; the guest does, and so do WSL, Cygwin and Git Bash. Readers already treated LX_SYMLINK as a
 symlink; this also
 - fixes read_lx_symlink_by_handle, which returned the 4-byte version field
   as part of the target (so links written by WSL read back with a "\x02\0\0\0"
@@ -34,12 +34,14 @@ The links survive remounts and are interoperable with WSL, Cygwin and MSYS2.
 Tests: lx_symlink_payload_round_trips, and
 lx_symlink_is_created_without_privilege_and_reads_back (relative, absolute
 and escaping targets, run as a non-elevated user).
+a_symlink_stays_within_the_shared_directory now expects such a link for
+targets that leave the share, where it expected EINVAL.
 ---
- .../src/virtio/fs/windows/passthrough.rs      | 202 +++++++++++++++---
- 1 file changed, 168 insertions(+), 34 deletions(-)
+ .../src/virtio/fs/windows/passthrough.rs      | 222 ++++++++++++++----
+ 1 file changed, 182 insertions(+), 40 deletions(-)
 
 diff --git a/src/devices/src/virtio/fs/windows/passthrough.rs b/src/devices/src/virtio/fs/windows/passthrough.rs
-index 7c8ec047..7597e09f 100644
+index 7c8ec04..bcc8b31 100644
 --- a/src/devices/src/virtio/fs/windows/passthrough.rs
 +++ b/src/devices/src/virtio/fs/windows/passthrough.rs
 @@ -50,7 +50,7 @@ use windows_sys::Win32::Storage::FileSystem::{
@@ -269,7 +271,45 @@ index 7c8ec047..7597e09f 100644
          let cleanup = CreatedEntry::new(&link_path);
  
          if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
-@@ -3889,6 +3988,41 @@ mod tests {
+@@ -3819,6 +3918,8 @@ mod tests {
+         assert_eq!(fs::read(&share.outside).unwrap(), b"host");
+     }
+ 
++    /// The guest may give a link any target. One that leaves the share is made a link that
++    /// the host does not follow, and it reaches the guest as it was given.
+     #[test]
+     fn a_symlink_stays_within_the_shared_directory() {
+         let share = Share::new("symlink");
+@@ -3826,16 +3927,22 @@ mod tests {
+ 
+         for (target, name) in [
+             (c"..".to_owned(), c"up"),
++            (c"../outside.txt".to_owned(), c"above"),
+             (c"..\\outside.txt".to_owned(), c"beside"),
+             (name_of(&share.outside), c"host"),
+         ] {
+-            refused(
+-                fs.symlink(CTX, &target, fuse::ROOT_ID, name, Extensions::default()),
+-                einval(),
+-                "a symlink target reached an entry outside the share",
+-            );
++            let link = fs
++                .symlink(CTX, &target, fuse::ROOT_ID, name, Extensions::default())
++                .unwrap();
++            assert_eq!(fs.readlink(CTX, link.inode).unwrap(), target.to_bytes());
+             let made = share.root.join(name.to_str().unwrap());
+-            assert!(fs::symlink_metadata(&made).is_err(), "{made:?}");
++            let handle = open_attributes(&made, FILE_READ_ATTRIBUTES);
++            assert_eq!(
++                read_lx_symlink_by_handle(handle.as_raw()).unwrap(),
++                target.to_bytes()
++            );
++            assert!(fs::read(&made).is_err(), "{made:?} was followed");
++            assert!(fs::read_dir(&made).is_err(), "{made:?} was followed");
+         }
+     }
+ 
+@@ -3889,6 +3996,41 @@ mod tests {
          }
      }
  

@@ -8,7 +8,10 @@
   `f6f5811`, so the PR also brings the fork's `main` up to that upstream
   commit.
 - Commits: six, one for each file in `deps/libkrun-patches/0001–0006`. Each
-  has the same content as its patch and is signed off (DCO).
+  has the same content as its patch and is signed off (DCO). Patches 0007
+  (the default owner of shared files), 0008 (a backport of upstream
+  `6046d5c6`, appends), 0009 (files the host changed or moved) and 0010–0024
+  (what the server accepts from the guest) are not on the branch yet.
 
 Once this branch is merged, `deps/build-libkrun.ps1 -NoPatches` can build
 from the fork commit instead of patching upstream at build time.
