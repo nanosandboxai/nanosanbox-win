@@ -27,6 +27,10 @@
 //! An entry another program holds open without FILE_SHARE_DELETE cannot be
 //! moved: the share fails to prepare with that path, and nothing changes.
 //!
+//! A volume that cannot make folders case-sensitive (FAT32, exFAT: no
+//! case-sensitive search) is left as it is too: there names that differ only
+//! in case are one name, as Windows has them.
+//!
 //! A read-only share is left as it is: the guest cannot create names in it,
 //! so it never needs the flag, and the host directory may be one the user
 //! can only read (owned by SYSTEM or Administrators), where neither the flag
@@ -52,13 +56,63 @@ use windows_sys::Win32::Security::{
     ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileCaseSensitiveInfo, GetFileInformationByHandleEx, MoveFileExW,
-    SetFileInformationByHandle, FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    CreateFileW, FileCaseSensitiveInfo, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW, MoveFileExW, SetFileInformationByHandle,
+    FILE_CASE_SENSITIVE_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
 };
 
 const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
+/// `FILE_CASE_SENSITIVE_SEARCH` of the volume flags.
+const CASE_SENSITIVE_SEARCH: u32 = 0x1;
+
+/// Whether a volume with these flags can make a folder case-sensitive.
+fn has_case_sensitive_dirs(volume_flags: u32) -> bool {
+    volume_flags & CASE_SENSITIVE_SEARCH != 0
+}
+
+/// The flags of the volume that `root` is on, as the walk opens it: a link or junction itself,
+/// not its target. Needs no more than to read its attributes.
+fn volume_flags(root: &Path) -> io::Result<u32> {
+    #[cfg(test)]
+    if let Some(flags) = tests::VOLUME_FLAGS.with(|flags| flags.get()) {
+        return Ok(flags);
+    }
+    let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let h = unsafe { OwnedHandle::from_raw_handle(h) };
+    let mut flags = 0u32;
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            h.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags)
+}
 
 fn open_dir(p: &Path) -> io::Result<OwnedHandle> {
     let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -362,6 +416,26 @@ fn grant_self_delete_child(dir: &Path) -> io::Result<()> {
 /// not followed). Returns (directories seen, directories changed). See the
 /// module comment for the delete-child grant on ACCESS_DENIED.
 pub fn make_tree_case_sensitive(root: &Path) -> io::Result<(usize, usize)> {
+    make_tree_case_sensitive_with(root, volume_flags(root))
+}
+
+/// As [`make_tree_case_sensitive`], with the flags of the volume (or why they could not be
+/// read). Without them the walk goes on, and fails or is granted as it does on its own.
+fn make_tree_case_sensitive_with(
+    root: &Path,
+    flags: io::Result<u32>,
+) -> io::Result<(usize, usize)> {
+    match flags {
+        Ok(flags) if !has_case_sensitive_dirs(flags) => {
+            crate::log::line(&format!(
+                "{}: the volume has no case-sensitive folders (flags {flags:#x}); left as it is",
+                root.display()
+            ));
+            return Ok((0, 0));
+        }
+        Ok(_) => {}
+        Err(e) => crate::log::line(&format!("volume of {}: {e}", root.display())),
+    }
     match walk(root) {
         Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
             crate::log::line(&format!(
@@ -417,6 +491,11 @@ fn walk(root: &Path) -> io::Result<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// What the volume says it has, instead of asking it.
+        pub(super) static VOLUME_FLAGS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
     use std::os::windows::fs::OpenOptionsExt;
 
     fn tree(root: &Path) {
@@ -450,6 +529,56 @@ mod tests {
             .filter(|n| n.to_string_lossy().starts_with(STAGING_PREFIX))
             .collect();
         assert!(left.is_empty(), "staging left behind: {left:?}");
+    }
+
+    /// NTFS has case-sensitive search; FAT32 and exFAT have only case-preserved and Unicode
+    /// names, and their folders are left as they are.
+    #[test]
+    fn only_a_volume_with_case_sensitive_search_is_changed() {
+        const CASE_PRESERVED: u32 = 0x2;
+        const UNICODE: u32 = 0x4;
+        assert!(!has_case_sensitive_dirs(CASE_PRESERVED | UNICODE));
+        assert!(has_case_sensitive_dirs(0x1 | CASE_PRESERVED | UNICODE));
+        let t = tempfile::tempdir().unwrap();
+        assert!(has_case_sensitive_dirs(volume_flags(t.path()).unwrap()));
+        // A tree on a volume as FAT32 has it: nothing is changed, and that is no error.
+        let root = t.path().join("share");
+        tree(&root);
+        let fat = Ok(CASE_PRESERVED | UNICODE);
+        assert_eq!(make_tree_case_sensitive_with(&root, fat).unwrap(), (0, 0));
+        assert!(!is_case_sensitive(&root).unwrap());
+        // Flags that cannot be read: the walk goes on as before.
+        let unread = Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32));
+        assert_eq!(make_tree_case_sensitive_with(&root, unread).unwrap().0, 3);
+        assert!(is_case_sensitive(&root).unwrap());
+    }
+
+    /// The volume is asked, and a share on one as FAT32 is left as it is.
+    #[test]
+    fn the_volume_of_a_share_is_asked() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("share");
+        tree(&root);
+        VOLUME_FLAGS.with(|flags| flags.set(Some(0x2 | 0x4)));
+        let made = make_tree_case_sensitive(&root);
+        VOLUME_FLAGS.with(|flags| flags.set(None));
+        assert_eq!(made.unwrap(), (0, 0));
+        assert!(!is_case_sensitive(&root).unwrap());
+    }
+
+    /// A junction as the root is asked about itself, as the walk opens it, not its target:
+    /// one whose target is gone still answers.
+    #[test]
+    fn a_junction_as_the_root_is_asked_about_itself() {
+        let t = tempfile::tempdir().unwrap();
+        let (link, target) = (t.path().join("link"), t.path().join("gone"));
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(has_case_sensitive_dirs(volume_flags(&link).unwrap()));
     }
 
     #[test]
