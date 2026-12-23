@@ -9,7 +9,7 @@ Run on Windows 11 x64 as a normal user (no admin). Outputs go to `deps/out/`
 | Input | Value |
 |---|---|
 | Source | `https://github.com/containers/libkrun` (default) or the fork `https://github.com/nanosandboxai/libkrun`, commit `f6f5811a91bb44015a4c46b02e529f06e55dc166` (fetched by SHA) |
-| Patches | `libkrun-patches/0001…0006` (applied in order; their SHA-256 is written to `BUILDINFO.txt`) |
+| Patches | `libkrun-patches/0001…0024` (applied in order; their SHA-256 is written to `BUILDINFO.txt`) |
 | Features | `blk,net,ffi` (krun.dll); `timesync` (krun-init) |
 | Outputs | `krun.dll`, `krun.dll.lib`, `libkrun.h`; `krun-init`: the patched guest init (static x86_64 musl ELF, no extension), shipped as `bin\krun-init` next to `krun.dll`. `nanosb-win-vmm` boots every guest with it instead of the init embedded by `krun-init-blob`, because patches 0004 (guest exit code with a block-device root) and 0005 (console reopened on the final /dev, so `tty`/ttyname() work) live in it; a missing `krun-init` is a typed spec error, never a silent fallback. |
 | Toolchain | Rust 1.100.1 + `x86_64-unknown-linux-musl` target, LLVM 23.1.7 (`C:\llvm`), VS 2022 Build Tools |
@@ -29,6 +29,10 @@ verified 2026-12-12 as the normal user). GitHub's `windows-latest` image has a
 different MSVC toolset and so gives a different, equally reproducible hash; the release notes record the
 hashes of the files actually shipped.
 
+The `krun.dll` hash below is of a build with patches 0001–0006. Patches 0007
+to 0024 change it: OPEN until a build with the pinned LLVM gives the new one.
+They do not touch `krun-init`.
+
 ```
 4d26daf584a70590b182a25b2708d02b4ce23a863ad043dafdb898710cf8513f  krun.dll
 cdd7b73ea38ebdc2e8a1f8d1548af4fd88b2e4b7fad04e6901c3dd3d15cd59fe  krun.dll.lib
@@ -39,6 +43,170 @@ cdd7b73ea38ebdc2e8a1f8d1548af4fd88b2e4b7fad04e6901c3dd3d15cd59fe  krun.dll.lib
 ```bat
 powershell -ExecutionPolicy Bypass -File deps\build-libkrun.ps1 -OutDir C:\dev\out\libkrun
 ```
+
+**Owner of shared files (patch 0007).** The virtio-fs server keeps the Linux
+owner of a file in its NTFS extended attributes (`$LXUID`, `$LXGID`), which
+only a guest writes. A file without them, such as one a Windows program adds
+or replaces while a sandbox runs, has the owner of the shared folder:
+
+- The server reads the folder's owner when it starts. After that only a
+  `chown` of the folder by its own guest changes it, so sandboxes that share a
+  folder keep their own default. On a volume without extended attributes
+  the owner lasts for the run (run on FAT32 and exFAT, see below).
+- An owner stored on a file always wins, `0:0` included, and every sandbox
+  that shares the folder sees it. A sandbox started later also takes the owner
+  the last `chown` stored on the folder.
+- Behind a live mount, which is a junction the guest gives to its user, a file
+  Windows adds has the owner stored on the junction (patch 0022). An entry
+  the guest moves across a mount point keeps the owner it was shown with, as
+  Linux keeps owners across `mv`: before the rename it is stored on the entry,
+  and on a folder also the owner that what is in it without one of its own is
+  shown with. Everything in a moved folder keeps its owner that way, at any
+  depth and also what the guest never looked up, with one write for the whole
+  folder. While the folder is out of the live mount, a later `chown` of the
+  junction changes nothing in it, and what Windows adds in it takes the owner
+  it was moved with, not the junction's. Moved to any place that shows that
+  same owner anyway (back, or into another live mount of the same owner), it
+  follows the junction there again. Moved into a live mount whose owner is
+  another one by then, it keeps the owner it was moved with. A copy of such a
+  folder made on Windows (Explorer, `robocopy`, `CopyFile`) carries that owner
+  too, also inside a live mount, as extended attributes are copied with it. A
+  hard link made across a junction keeps the owner as a move does. A set-id
+  bit that was not shown stays hidden. If the owner cannot be stored, the
+  rename fails with that error and nothing moves; if Windows then refuses the
+  rename, the folder is left as it was, unless storing that fails too: then
+  what is on disk counts from the next lookup in the folder. A mark another
+  sandbox makes is seen at the first lookup in the folder after its attributes
+  are read again, once the mark is at least a second old; a rename into it
+  reads it again then too. A rename within one folder reads no extended
+  attributes; between folders, a mark that cannot be read counts as none. A
+  move to another volume
+  stores nothing: Windows refuses it (`EXDEV`) and `mv` copies.
+- FAT32 and exFAT have no extended attributes. A share there keeps the
+  folder's owner for the run. `chmod` and `chown` succeed and change nothing,
+  as on Linux's FAT with `quiet`, so git works there; `mknod` of a FIFO,
+  socket or device is `EPERM`, and so are hard links and symlinks (patch
+  0023). Names that differ only in case reach the same file, as on Windows: a
+  repository with two such names keeps only one of them there.
+  ReFS on a Dev Drive has extended attributes and case-sensitive folders, and
+  behaves as NTFS there.
+- Default modes stay `0755` and `0644`.
+- A setuid or setgid file never takes the folder's owner: a `chmod` that sets
+  such a bit stores the owner too, and a stored bit without one is not shown.
+- **Ship this `krun.dll` only with a guest agent that gives the shared folder
+  itself to the sandbox's user at every boot.** An agent that skips a folder
+  another uid owns leaves every file without a stored owner with that uid.
+
+**Appends (patch 0008).** A guest's append goes to the end of the file on
+Windows, not to the size the guest remembers (for up to 5 s), so it no longer
+overwrites what a Windows program just saved or leaves a hole. A backport of
+upstream `6046d5c6aae23f77da3b3c8ed484d372ed1995db`: drop it when the pinned
+commit contains that one.
+
+**Files Windows just changed (patch 0009).** The guest remembers names and
+sizes for 5 s. When it opens a file that a Windows program saved, replaced,
+renamed to a backup or deleted meanwhile, the server sends it back once to
+look the name up again (`ESTALE`; the guest's kernel repeats the call, so the
+program does not see it, except as listed below). Without it a program that
+edits a file right after a save on Windows cuts off what was added, so
+**0007 must not ship without 0009**: before 0007 a normal user could not write
+to such files at all.
+
+- A program that is killed at the wrong moment can, very rarely, let the next
+  open of another one through unchecked. After a replace by rename that one gets
+  the old file.
+- Not covered, up to 5 s old: a file that is already open, `stat` without an
+  open, and `mkdir`, `unlink` or `rename` in a folder that Windows replaced;
+  the names of a file that has more than eight; and a file that Windows saved
+  with the same size at the moment the sandbox was writing to it.
+- A program can see "Stale file handle" from `fstat`, `fchmod` or an xattr call
+  on a *folder* it has open and Windows has removed: the kernel does not repeat
+  those. For open files the server uses the open file instead.
+- Without patch 0024, not covered at all: a file or folder of the share that is
+  mounted again inside the sandbox (`docker run -v`) and that Windows
+  *replaces*. It is "No such file or directory" until it is mounted again. The
+  same for the shared folder itself when it is deleted and made again. With
+  0024 they follow their path, except what a program in the sandbox has open,
+  and what a program there deletes and makes again. If Windows keeps the old
+  file as a backup and a program in the sandbox has listed the folder since, the
+  mount stays with the backup.
+- For up to 5 s after a save, `stat` and programs that read exactly the size
+  they get from it (Node) can see the old size of such a mounted file. Reading
+  to the end gets everything.
+- A file shared on its own that Windows *replaces* stays the old one until the
+  sandbox restarts. A save in place is covered.
+- `stale.rs` and the `inode_error` hook in `server.rs` are the same files as for
+  Linux and macOS in the fork: keep them in step.
+
+**Windows results.** Run on the Windows 11 test VM as the normal user, with
+`krun.dll` and the tests built from patches 0001–0024: libkrun `virtio::fs` 281
+of 281 (each moved-folder and owner test also with its tree older than a
+second) and `nanosb-win-vmm` `share` 8 of 8. Each check was also run with its
+code changed back, and fails then, except two: the parent walk of
+`known_below` matters only while a rename and a lookup of the same folder run
+at once, and clearing the cached attributes after an owner is stored is a
+second guard behind the rename's own state. Also run: a git repository moved
+out of a live mount and committed to as the user; NTFS, FAT32, exFAT and a ReFS
+Dev Drive with `git` and `cp -p`; a live mount on FAT32 and on a second NTFS
+volume, with `mv` of files and folders out of it.
+
+**What the server accepts (patches 0010–0020).**
+
+- **Handles (0010).** The guest gets numbers of a table, not Windows handle
+  values. A request with a number the server did not give, or for another file,
+  kind or access, gets `EBADF`.
+- **Types and links (0011).** Only a folder can be a parent, only regular files
+  are opened, and what is opened must be the entry the guest looked up. Names
+  are resolved relative to the open folder. Links are left to the guest;
+  junctions and mount points made on Windows are followed.
+
+  | Reparse point | To the guest |
+  |---|---|
+  | Symlink, WSL symlink | a link |
+  | Junction, volume mount point | a folder, followed |
+  | Any other kind, such as deduplicated or compressed (WOF) files | the file or folder itself |
+  | WSL socket, FIFO, device | a regular file; Windows refuses to open it |
+- **Lengths (0012).** A name over 255 UTF-16 units, or a path over about 32,700
+  characters, gives `ENAMETOOLONG`.
+- **Ranges (0013).** Offsets, lengths and times are checked before they are
+  used: `EINVAL` or `EFBIG`, and the nearest time Windows can hold.
+- **Opens (0014).** A test asks Windows for each kind of open the server
+  makes, on a folder and on a file, and checks that it is taken.
+- **Place (0016).** Only what is in the shared folder now is opened, or behind a
+  junction in it. A file or folder that is moved elsewhere on Windows is "No such
+  file or directory" in the sandbox from then on. A file that a program in the
+  sandbox has open stays usable until it is closed, and until then can be opened
+  again through a mount or `/proc/self/fd`, but not by its name. No symlink on
+  the way is followed, except behind a junction. 0015: an open of a file that was looked up never creates
+  one. A file with several names (hard links) is not gone with one of them.
+  A change by a path (`truncate`, `chmod`, `chown`, `touch`, xattrs, `ln`) to a
+  file that Windows has replaced goes to the new file, not to the backup or
+  another name of the old one. Two limits, for up to 5 s: if a program in the
+  sandbox still has the old file open, a change by path other than `truncate`
+  and `ln` goes to that one, and three names of one file in one command can
+  confuse the second try. `stale.rs` and `budget.rs` are the fork's
+  (`d219f169`), apart from one function of patch 0024.
+- **Symlinks (0017).** A link made in the sandbox is one that all Windows
+  programs follow only if its target has no `..` (and with Developer Mode or
+  elevated). All others are WSL links: they work in the sandbox, and WSL, Cygwin
+  and Git Bash follow them; ordinary Windows programs do not.
+- **Rename and link (0018)** work in the open folders. Making a Windows symlink
+  takes a path, and its folder is kept in place meanwhile.
+- **Errors (0019).** `fallocate` only makes files longer; punching a hole or
+  keeping the size is `EOPNOTSUPP`. Making a name that is not UTF-8 is `EILSEQ`,
+  and looking one up finds nothing. Names
+  such as `CON` or `x.` can be made, as WSL does, and are awkward for Windows
+  programs.
+- **Requests and names (0020).** A request that makes no sense gets an error and
+  the next one its turn. On a read-only share an open changes nothing. As in the
+  fork for Linux and macOS.
+- **Memory (0021).** All shares of a sandbox together use at most as much of the
+  host's memory for files that it knows, open files and listings as the sandbox
+  has RAM, 512 MB at least. A known file counts as about 0.9 KB, its path and
+  twice its name. Beyond that a request is refused (`ENOMEM`, one line in the
+  log), nothing is left half made, and the rest goes on. A listing that a program
+  has begun to read is kept. At most 65,536 files can be open in all shares
+  together (`ENFILE`), as Windows itself has no limit for a process.
 
 ## libkrunfw (`libkrunfw.dll`, production `-windows` kernel) — `build-libkrunfw.ps1` (WIN-19)
 
